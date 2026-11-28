@@ -66,11 +66,11 @@ void ck(cudaError_t e, const char* what) {
 
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// swiglu_kernel (n_ff 640), then quantize_mmq_q8_1<D4>'s rows of its output, in one pass: a block per row (128
-// threads, 4 values each, blockIdx.y the row's 512-value half), H never stored.  Each value is swiglu_kernel's
-// expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags: the same bits).
-template <bool IL>
+#if !defined(__HIPCC__)
+// swiglu_kernel (n_ff 640), then quantize_mmq_q8_1<D4|DS4>'s rows of its output, in one pass: a block per row (128
+// threads, 4 values each, blockIdx.y the row's 512-value half), H never stored.  Bit-exact to swiglu + quantize_mmq_q8_1
+// for both D4 (Q8_0, etc.) and DS4 (Q5_1, Q4_K, Q5_K, etc.).
+template <bool IL, bool DS4>
 __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
                                                            int64_t rows) {
     constexpr int64_t n_ff = 640, ne0 = 1024;   // the padded row: pad512(640)
@@ -100,6 +100,12 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
     for (int offset = 32 / 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    float sum = 0.0f;
+    if constexpr (DS4) {
+        sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+        for (int offset = 32 / 8; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
     const float d_inv = 127.0f / amax;
     char4 c;
     c.x = roundf(xi.x * d_inv);
@@ -110,7 +116,10 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
     const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
     block_q8_1_mmq* yb = y + k_block * rows + r;
     reinterpret_cast<char4*>(yb->qs)[iqs / 4] = c;
-    if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+    if (iqs % 32 == 0) {
+        if constexpr (DS4) yb->ds4[iqs / 32] = make_half2(d, sum);
+        else yb->d4[iqs / 32] = d;
+    }
 }
 #endif
 
@@ -589,24 +598,43 @@ void prep_group(const GuardTab& g, size_t guard_bytes, void* tail_gu, void* tail
 }
 
 bool swiglu_quant_ok(int t) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    // the q8_1 D4 rows quantize() writes for a down product's H (K 640)
-    return supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
+#if !defined(__HIPCC__)
+    if (!supported(t) || fp4_activations(t)) return false;
+    const auto lay = mmq_get_q8_1_ds_layout((ggml_type) t);
+    return lay == MMQ_Q8_1_DS_LAYOUT_D4 || lay == MMQ_Q8_1_DS_LAYOUT_DS4;
 #else
     (void) t;
-    return false;   // HIP: not checked against the HIP build's quantizer; outside the SM60 build: not built
+    return false;
 #endif
 }
 
 void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     if (rows <= 0) return;
     const dim3 grid((unsigned) rows, 2);
-    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
-    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+    if (interleaved) swiglu_quant_kernel<true, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+    else swiglu_quant_kernel<false, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
     ck(cudaGetLastError(), "swiglu_quant");
 #else
     (void) gu; (void) hq; (void) rows; (void) interleaved; (void) stream;
+#endif
+}
+
+void swiglu_quant_t(const float* gu, void* hq, int64_t rows, int t, bool interleaved, void* stream) {
+#if !defined(__HIPCC__)
+    if (rows <= 0) return;
+    const dim3 grid((unsigned) rows, 2);
+    const bool ds4 = mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_DS4;
+    if (ds4) {
+        if (interleaved) swiglu_quant_kernel<true, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+        else swiglu_quant_kernel<false, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+    } else {
+        if (interleaved) swiglu_quant_kernel<true, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+        else swiglu_quant_kernel<false, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+    }
+    ck(cudaGetLastError(), "swiglu_quant_t");
+#else
+    (void) gu; (void) hq; (void) rows; (void) t; (void) interleaved; (void) stream;
 #endif
 }
 

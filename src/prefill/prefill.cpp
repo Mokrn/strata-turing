@@ -161,6 +161,7 @@ void gather_strata_q2(const uint8_t*, void*, void*, void*) {}
 void swiglu(const float*, float*, int64_t, int64_t, bool, void*) {}
 bool swiglu_quant_ok(int) { return false; }
 void swiglu_quant(const float*, void*, int64_t, bool, void*) {}
+void swiglu_quant_t(const float*, void*, int64_t, int, bool, void*) {}
 void swiglu_scaled(const float*, float*, int64_t, int64_t, const int32_t*, int, const float*, int64_t, void*) {}
 void down_row_scales(float*, const int32_t*, int, const float*, int64_t, void*) {}
 void iota(int32_t*, int64_t, void*) {}
@@ -945,6 +946,10 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
 // STRATA_PF_DM16 (gfx11, the F16 fused expert kernels): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
 inline bool pf_dm16() {
     static const bool on = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+inline bool pf_swiglu_quant_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_SWIGLU_QUANT"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
 inline bool hc_upmix() {
@@ -6573,10 +6578,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     gu.n = ngx; gu.xq = P.Xq_g; gu.bounds = rel; gu.ids = P.ident;
                                     gu.total_rows = nr; gu.max_rows = maxr; gu.dst = P.GU_g; gu.ld_dst = kFF2;
                                     P.run_ctx->run(gu, ps);
-                                    mmq::swiglu(P.GU_g, P.H_g, nr, kFF, !lay.native, ps);
-                                    if (had_d)   // APR: folded down weights take H (s * h), on this card as on the primary
-                                        strata::kernels::hadamard_rows(P.H_g, P.H_g, nr, kFF, had_block, P.had_sh[(size_t) l], ps);
-                                    mmq::quantize(P.H_g, nullptr, P.Hq_g, mmq_dt, kFF, kFF, nr, ps);
+                                    if (!had_d && pf_swiglu_quant_on() && kFF == 640 && mmq::swiglu_quant_ok(mmq_dt)) {
+                                        mmq::swiglu_quant_t(P.GU_g, P.Hq_g, nr, mmq_dt, !lay.native, ps);
+                                    } else {
+                                        mmq::swiglu(P.GU_g, P.H_g, nr, kFF, !lay.native, ps);
+                                        if (had_d)   // APR: folded down weights take H (s * h), on this card as on the primary
+                                            strata::kernels::hadamard_rows(P.H_g, P.H_g, nr, kFF, had_block, P.had_sh[(size_t) l], ps);
+                                        mmq::quantize(P.H_g, nullptr, P.Hq_g, mmq_dt, kFF, kFF, nr, ps);
+                                    }
                                     const int b = (int) (g2 & 1);
                                     if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
                                     mmq::Product dn;
@@ -6652,11 +6661,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     gu.n = ngx; gu.xq = P.Xq; gu.bounds = P.bounds + j0; gu.ids = P.ident;
                                     gu.total_rows = rows_peer; gu.max_rows = maxr; gu.dst = P.GU; gu.ld_dst = kFF2;
                                     P.run_ctx->run(gu, ps);
-                                    mmq::swiglu(P.GU + r0 * kFF2, P.H + r0 * kFF, nr, kFF, !lay.native, ps);
-                                    if (had_d)   // APR: as above
-                                        strata::kernels::hadamard_rows(P.H + r0 * kFF, P.H + r0 * kFF, nr, kFF, had_block,
-                                                                       P.had_sh[(size_t) l], ps);
-                                    mmq::quantize(P.H + r0 * kFF, nullptr, P.Hq, mmq_dt, kFF, kFF, nr, ps);
+                                    if (!had_d && pf_swiglu_quant_on() && kFF == 640 && mmq::swiglu_quant_ok(mmq_dt)) {
+                                        mmq::swiglu_quant_t(P.GU + r0 * kFF2, P.Hq, nr, mmq_dt, !lay.native, ps);
+                                    } else {
+                                        mmq::swiglu(P.GU + r0 * kFF2, P.H + r0 * kFF, nr, kFF, !lay.native, ps);
+                                        if (had_d)   // APR: as above
+                                            strata::kernels::hadamard_rows(P.H + r0 * kFF, P.H + r0 * kFF, nr, kFF, had_block,
+                                                                           P.had_sh[(size_t) l], ps);
+                                        mmq::quantize(P.H + r0 * kFF, nullptr, P.Hq, mmq_dt, kFF, kFF, nr, ps);
+                                    }
                                     mmq::Product dn;
                                     dn.w = P.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
                                     dn.n = ngx; dn.xq = P.Hq; dn.bounds = P.bounds + n + 1 + g2 * (MMQ_GROUP + 1);
@@ -7028,14 +7041,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         gu.total_rows = rows_local; gu.max_rows = maxr; gu.dst = m.GU - ra * kFF2; gu.ld_dst = kFF2;
                                         gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
                                         m.mmq_ctx->run(gu, m.cs);
-                                        if (lay.native && lay.fmt[(size_t) l].tail_off)
-                                            mmq::swiglu_scaled(m.GU, m.H, nra, kFF, m.bounds_dev + rg.a, nx, m.grp_tail + eo * 4, ra, m.cs);
-                                        else
-                                            mmq::swiglu(m.GU, m.H, nra, kFF, !lay.native, m.cs);
-                                        if (had_d)   // per row, as the whole group's path
-                                            strata::kernels::hadamard_rows(m.H, m.H, nra, kFF, had_block, had_sh, m.cs);
-                                        pt.mark(kPfGemmD, cs);
-                                        mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, kFF, kFF, nra, m.cs, m.Hscale);
+                                        if (!had_d && !(lay.native && lay.fmt[(size_t) l].tail_off) && pf_swiglu_quant_on() && kFF == 640 && mmq::swiglu_quant_ok(mmq_dt)) {
+                                            pt.mark(kPfGemmD, cs);
+                                            mmq::swiglu_quant_t(m.GU, m.Hq, nra, mmq_dt, !lay.native, m.cs);
+                                        } else {
+                                            if (lay.native && lay.fmt[(size_t) l].tail_off)
+                                                mmq::swiglu_scaled(m.GU, m.H, nra, kFF, m.bounds_dev + rg.a, nx, m.grp_tail + eo * 4, ra, m.cs);
+                                            else
+                                                mmq::swiglu(m.GU, m.H, nra, kFF, !lay.native, m.cs);
+                                            if (had_d)   // per row, as the whole group's path
+                                                strata::kernels::hadamard_rows(m.H, m.H, nra, kFF, had_block, had_sh, m.cs);
+                                            pt.mark(kPfGemmD, cs);
+                                            mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, kFF, kFF, nra, m.cs, m.Hscale);
+                                        }
                                         mmq::Product dn;
                                         dn.w = m.grp_d + eo * mmq_db; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
                                         dn.n = nx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + rg.rel;
@@ -7081,15 +7099,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
                                 if (direct) gu.tab = &tgu;
                                 m.mmq_ctx->run(gu, m.cs);
-                                if (lay.native && lay.fmt[(size_t) l].tail_off)   // gate/up scales applied as read
-                                    mmq::swiglu_scaled(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, m.bounds_dev + j0, ngx,
-                                                       m.grp_tail, r0, m.cs);
-                                else
-                                    mmq::swiglu(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, !lay.native, m.cs);
-                                if (had_d)
-                                    strata::kernels::hadamard_rows(m.H + r0 * kFF, m.H + r0 * kFF, nr, kFF, had_block, had_sh, m.cs);
-                                pt.mark(kPfGemmD, cs);
-                                mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, m.Hscale);
+                                if (!had_d && !(lay.native && lay.fmt[(size_t) l].tail_off) && pf_swiglu_quant_on() && kFF == 640 && mmq::swiglu_quant_ok(mmq_dt)) {
+                                    pt.mark(kPfGemmD, cs);
+                                    mmq::swiglu_quant_t(m.GU + r0 * kFF2, m.Hq, nr, mmq_dt, !lay.native, m.cs);
+                                } else {
+                                    if (lay.native && lay.fmt[(size_t) l].tail_off)   // gate/up scales applied as read
+                                        mmq::swiglu_scaled(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, m.bounds_dev + j0, ngx,
+                                                           m.grp_tail, r0, m.cs);
+                                    else
+                                        mmq::swiglu(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, !lay.native, m.cs);
+                                    if (had_d)
+                                        strata::kernels::hadamard_rows(m.H + r0 * kFF, m.H + r0 * kFF, nr, kFF, had_block, had_sh, m.cs);
+                                    pt.mark(kPfGemmD, cs);
+                                    mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, m.Hscale);
+                                }
                                 mmq::Product dn;
                                 dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
                                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);

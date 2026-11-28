@@ -129,6 +129,7 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 /// STRATA_EXPERIMENTAL_SM60 build.
 bool swiglu_quant_ok(int ggml_type);
 void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream);
+void swiglu_quant_t(const float* gu, void* hq, int64_t rows, int ggml_type, bool interleaved, void* stream);
 /// swiglu of an NVFP4 group's gate/up rows (split halves) with scale_gu_rows' scales applied as they are read.
 void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
                    const float* tails, int64_t row0, void* stream);

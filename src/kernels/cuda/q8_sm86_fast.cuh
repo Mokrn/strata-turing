@@ -319,7 +319,7 @@ inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y,
     // Optimal Turing SM75 & Ampere dispatch:
     // - n_out in (2560, 32768) (qkv/gate/q/hc_up): TC wins from C>=3 (431-461 GB/s)
     // - n_out <= 2560 (out/shared_down) or >= 32768 (lm_head): subwarp RPB=4 wins C=1..4 (435-540 GB/s), TC wins C>=5 (up to 2.6x)
-    const int tc_min = (n_out > 2560 && n_out < 32768) ? 3 : 5;
+    const int tc_min = (n_out > 2560) ? 3 : 5;
     if (tc_on > 0 && tc_arch_supported() && ncols >= tc_min) {
         switch (ncols) {
             case 3:  return launch_tc<3>(qs, d, x, y, n_in, n_out, s);
