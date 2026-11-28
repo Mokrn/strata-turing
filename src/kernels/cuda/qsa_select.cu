@@ -2492,7 +2492,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                     cc_minor[dev] = minor + 1;
                 else cudaGetLastError();
             }
-            if (!simt && sm75_tc > 0 && cc_major[dev] == 7 && (cc_minor[dev] - 1) >= 5) {
+            if (!simt && sm75_tc > 0 && nq >= 2 && cc_major[dev] == 7 && (cc_minor[dev] - 1) >= 5) {
                 const bool three_pass = (sm75_tc != 2);
                 const int smem = (three_pass ? 2 : 1) * (TC_QT * IDX_HEADS * SM75_QKC2 + SM75_NB * SM75_KKC2) * (int) sizeof(uint32_t);
                 const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;

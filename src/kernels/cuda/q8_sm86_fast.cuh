@@ -89,19 +89,9 @@ bool launch_col(const int8_t* qs, const half* d, const Q81Block* x, float* y,
         q8_subwarp_rows_kernel<NCOLS, RPB, TPR, true><<<unsigned((n_out + RPB - 1) / RPB), RPB * TPR, 0, s>>>(qs, d, x, y, n_in, n_out);
         return true;
     }
-    if (n_out <= 2560) {
-        constexpr int RPB = 1, TPR = 32;
-        q8_subwarp_rows_kernel<NCOLS, RPB, TPR, true><<<unsigned(n_out), RPB * TPR, 0, s>>>(qs, d, x, y, n_in, n_out);
-        return true;
-    }
-    if constexpr (NCOLS >= 5) {
-        // 1-warp blocks with unroll-2 avoid register spill while keeping higher wave occupancy on sm_86.
-        constexpr int RPB = 1, TPR = 32;
-        q8_subwarp_rows_kernel<NCOLS, RPB, TPR, true><<<unsigned(n_out), RPB * TPR, 0, s>>>(qs, d, x, y, n_in, n_out);
-        return true;
-    }
+    // RPB=4, UNROLL2=false avoids register spill and sustains 435-540 GB/s on sm_75 across out(2560) & head(124160) for C=1..4.
     constexpr int RPB = 4, TPR = 32;
-    q8_subwarp_rows_kernel<NCOLS, RPB, TPR, true><<<unsigned((n_out + RPB - 1) / RPB), RPB * TPR, 0, s>>>(qs, d, x, y, n_in, n_out);
+    q8_subwarp_rows_kernel<NCOLS, RPB, TPR, false><<<unsigned((n_out + RPB - 1) / RPB), RPB * TPR, 0, s>>>(qs, d, x, y, n_in, n_out);
     return true;
 }
 
@@ -138,27 +128,32 @@ __device__ __forceinline__ void imma_m16n8k32_s8(int& d0, int& d1, int& d2, int&
 }
 
 template<int NCOLS, int WARPS>
-__launch_bounds__(WARPS * 32, 4)
+__launch_bounds__(WARPS * 32, (NCOLS <= 8 ? 3 : 4))
 __global__ void q8_imma_m16n8k32_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                         const Q81Block* __restrict__ x, float* __restrict__ y,
                                         int n_in, int n_out) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800 || __CUDA_ARCH__ == 750)
+    // Coalesced K_TILE=256 (8 Q8_0 blocks) SMEM staging: 16 threads x 16B = 256B contiguous per row,
+    // 8 in-flight int4 loads per warp, stride=68 uint32 (0-way bank conflicts), CTA-shared X in SMEM.
+    __shared__ __align__(16) uint32_t sA[WARPS][16][68];
+    __shared__ __align__(16) uint32_t sx[NCOLS][8][8];
+    __shared__ float sdx[NCOLS][8];
+
     const int nb = n_in >> 5;
-    const int warp = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int gid = lane >> 2;        // 0..7
     const int tig = lane & 3;         // 0..3
     const int row0 = (int(blockIdx.x) * WARPS + warp) * 16;
-    if (row0 >= n_out) return;
+
+    const int lcol = lane & 15;       // 0..15 -> 256 B contiguous per row
+    const int lrow0 = lane >> 4;      // 0 or 1
 
     const int r0 = row0 + gid;
     const int r1 = row0 + gid + 8;
     const bool v0 = (r0 < n_out);
     const bool v1 = (r1 < n_out);
-    const int* w0 = v0 ? reinterpret_cast<const int*>(qs + std::size_t(r0) * n_in) : nullptr;
-    const int* w1 = v1 ? reinterpret_cast<const int*>(qs + std::size_t(r1) * n_in) : nullptr;
-    const half* dr0 = v0 ? (dpl + std::size_t(r0) * nb) : nullptr;
-    const half* dr1 = v1 ? (dpl + std::size_t(r1) * nb) : nullptr;
 
     constexpr bool TWO_TILES = (NCOLS > 8);
     float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f, f0_3 = 0.0f;
@@ -169,60 +164,109 @@ __global__ void q8_imma_m16n8k32_kernel(const int8_t* __restrict__ qs, const hal
     const int c1_0 = 8 + tig * 2;
     const int c1_1 = 8 + tig * 2 + 1;
 
-    for (int b = 0; b < nb; ++b) {
-        const int kb = b * 8 + tig;
-        const uint32_t a0 = v0 ? static_cast<uint32_t>(__ldg(w0 + kb)) : 0u;
-        const uint32_t a1 = v1 ? static_cast<uint32_t>(__ldg(w1 + kb)) : 0u;
-        const uint32_t a2 = v0 ? static_cast<uint32_t>(__ldg(w0 + kb + 4)) : 0u;
-        const uint32_t a3 = v1 ? static_cast<uint32_t>(__ldg(w1 + kb + 4)) : 0u;
-        const float dw0 = v0 ? __half2float(__ldg(dr0 + b)) : 0.0f;
-        const float dw1 = v1 ? __half2float(__ldg(dr1 + b)) : 0.0f;
-
-        {
-            const Q81Block* xb = x + std::size_t(gid) * nb + b;
-            const int* xp = reinterpret_cast<const int*>(xb->qs);
-            const uint32_t b0 = static_cast<uint32_t>(__ldg(xp + tig));
-            const uint32_t b1 = static_cast<uint32_t>(__ldg(xp + tig + 4));
-            int d0, d1, d2, d3;
-            imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-            const float dx0 = __low2float(x[std::size_t(c0_0) * nb + b].ds);
-            const float dx1 = __low2float(x[std::size_t(c0_1) * nb + b].ds);
-            f0_0 += dw0 * dx0 * float(d0);
-            f0_1 += dw0 * dx1 * float(d1);
-            f0_2 += dw1 * dx0 * float(d2);
-            f0_3 += dw1 * dx1 * float(d3);
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int rem_b = (nb - b0 < 8) ? (nb - b0) : 8;
+        // 1. Stage X tile cooperatively across CTA
+        for (int idx = tid; idx < NCOLS * rem_b * 2; idx += WARPS * 32) {
+            const int j = idx / (rem_b * 2);
+            const int rem = idx - j * (rem_b * 2);
+            const int b = rem >> 1;
+            const int h = rem & 1;
+            const Q81Block* xb = x + std::size_t(j) * nb + (b0 + b);
+            const int* xp = reinterpret_cast<const int*>(xb->qs) + (h << 2);
+            *reinterpret_cast<int4*>(&sx[j][b][h * 4]) = make_int4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+            if (h == 0) sdx[j][b] = __low2float(xb->ds);
         }
-        if constexpr (TWO_TILES) {
-            const int cg = 8 + gid;
-            uint32_t b0 = 0u, b1 = 0u;
-            if (cg < NCOLS) {
-                const Q81Block* xb = x + std::size_t(cg) * nb + b;
-                const int* xp = reinterpret_cast<const int*>(xb->qs);
-                b0 = static_cast<uint32_t>(__ldg(xp + tig));
-                b1 = static_cast<uint32_t>(__ldg(xp + tig + 4));
+        // 2. Load 16 rows x 256 B per warp (256-B contiguous bursts, 8 in-flight int4 loads)
+        int4 regw[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int rr = row0 + k * 2 + lrow0;
+            if (rr < n_out && lcol < rem_b * 2) {
+                const int4* wp = reinterpret_cast<const int4*>(qs + std::size_t(rr) * n_in + std::size_t(b0) * 32);
+                regw[k] = __ldg(wp + lcol);
+            } else {
+                regw[k] = make_int4(0, 0, 0, 0);
             }
-            int d0, d1, d2, d3;
-            imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-            const float dx0 = (c1_0 < NCOLS) ? __low2float(x[std::size_t(c1_0) * nb + b].ds) : 0.0f;
-            const float dx1 = (c1_1 < NCOLS) ? __low2float(x[std::size_t(c1_1) * nb + b].ds) : 0.0f;
-            f1_0 += dw0 * dx0 * float(d0);
-            f1_1 += dw0 * dx1 * float(d1);
-            f1_2 += dw1 * dx0 * float(d2);
-            f1_3 += dw1 * dx1 * float(d3);
         }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            *reinterpret_cast<int4*>(&sA[warp][k * 2 + lrow0][lcol * 4]) = regw[k];
+        }
+        __syncthreads();
+
+        // 3. Load scales for r0 and r1
+        float dw0_arr[8], dw1_arr[8];
+        if (rem_b == 8 && ((b0 & 7) == 0) && ((nb & 7) == 0)) {
+            const uint4 sh0 = v0 ? __ldg(reinterpret_cast<const uint4*>(dpl + std::size_t(r0) * nb + b0)) : make_uint4(0, 0, 0, 0);
+            const uint4 sh1 = v1 ? __ldg(reinterpret_cast<const uint4*>(dpl + std::size_t(r1) * nb + b0)) : make_uint4(0, 0, 0, 0);
+            const half2* h0p = reinterpret_cast<const half2*>(&sh0);
+            const half2* h1p = reinterpret_cast<const half2*>(&sh1);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                dw0_arr[sub * 2 + 0] = __low2float(h0p[sub]);
+                dw0_arr[sub * 2 + 1] = __high2float(h0p[sub]);
+                dw1_arr[sub * 2 + 0] = __low2float(h1p[sub]);
+                dw1_arr[sub * 2 + 1] = __high2float(h1p[sub]);
+            }
+        } else {
+#pragma unroll
+            for (int sub = 0; sub < 8; ++sub) {
+                dw0_arr[sub] = (v0 && sub < rem_b) ? __half2float(__ldg(dpl + std::size_t(r0) * nb + b0 + sub)) : 0.0f;
+                dw1_arr[sub] = (v1 && sub < rem_b) ? __half2float(__ldg(dpl + std::size_t(r1) * nb + b0 + sub)) : 0.0f;
+            }
+        }
+
+#pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            if (sub >= rem_b) break;
+            const uint32_t a0 = sA[warp][gid][sub * 8 + tig];
+            const uint32_t a1 = sA[warp][gid + 8][sub * 8 + tig];
+            const uint32_t a2 = sA[warp][gid][sub * 8 + tig + 4];
+            const uint32_t a3 = sA[warp][gid + 8][sub * 8 + tig + 4];
+            const float dw0 = dw0_arr[sub];
+            const float dw1 = dw1_arr[sub];
+
+            {
+                const uint32_t b0v = (gid < NCOLS) ? sx[gid][sub][tig] : 0u;
+                const uint32_t b1v = (gid < NCOLS) ? sx[gid][sub][tig + 4] : 0u;
+                int d0, d1, d2, d3;
+                imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0v, b1v);
+                const float dx0 = (c0_0 < NCOLS) ? sdx[c0_0][sub] : 0.0f;
+                const float dx1 = (c0_1 < NCOLS) ? sdx[c0_1][sub] : 0.0f;
+                f0_0 += dw0 * dx0 * float(d0);
+                f0_1 += dw0 * dx1 * float(d1);
+                f0_2 += dw1 * dx0 * float(d2);
+                f0_3 += dw1 * dx1 * float(d3);
+            }
+            if constexpr (TWO_TILES) {
+                const int cg = 8 + gid;
+                const uint32_t b0v = (cg < NCOLS) ? sx[cg][sub][tig] : 0u;
+                const uint32_t b1v = (cg < NCOLS) ? sx[cg][sub][tig + 4] : 0u;
+                int d0, d1, d2, d3;
+                imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0v, b1v);
+                const float dx0 = (c1_0 < NCOLS) ? sdx[c1_0][sub] : 0.0f;
+                const float dx1 = (c1_1 < NCOLS) ? sdx[c1_1][sub] : 0.0f;
+                f1_0 += dw0 * dx0 * float(d0);
+                f1_1 += dw0 * dx1 * float(d1);
+                f1_2 += dw1 * dx0 * float(d2);
+                f1_3 += dw1 * dx1 * float(d3);
+            }
+        }
+        __syncthreads();
     }
 
     if (v0) {
-        y[std::size_t(c0_0) * n_out + r0] = f0_0;
-        y[std::size_t(c0_1) * n_out + r0] = f0_1;
+        if (c0_0 < NCOLS) y[std::size_t(c0_0) * n_out + r0] = f0_0;
+        if (c0_1 < NCOLS) y[std::size_t(c0_1) * n_out + r0] = f0_1;
         if constexpr (TWO_TILES) {
             if (c1_0 < NCOLS) y[std::size_t(c1_0) * n_out + r0] = f1_0;
             if (c1_1 < NCOLS) y[std::size_t(c1_1) * n_out + r0] = f1_1;
         }
     }
     if (v1) {
-        y[std::size_t(c0_0) * n_out + r1] = f0_2;
-        y[std::size_t(c0_1) * n_out + r1] = f0_3;
+        if (c0_0 < NCOLS) y[std::size_t(c0_0) * n_out + r1] = f0_2;
+        if (c0_1 < NCOLS) y[std::size_t(c0_1) * n_out + r1] = f0_3;
         if constexpr (TWO_TILES) {
             if (c1_0 < NCOLS) y[std::size_t(c1_0) * n_out + r1] = f1_2;
             if (c1_1 < NCOLS) y[std::size_t(c1_1) * n_out + r1] = f1_3;
@@ -248,7 +292,7 @@ inline bool tc_arch_supported() {
 template<int NCOLS>
 bool launch_tc(const int8_t* qs, const half* d, const Q81Block* x, float* y,
                int n_in, int n_out, cudaStream_t s) {
-    constexpr int WARPS = 2;  // 32 output rows/block -> >= 80 blocks for n_out=2560 (saturates 68 SMs on sm_75/sm_86)
+    constexpr int WARPS = (NCOLS <= 8) ? 4 : 2;  // 64 rows/CTA (19.7 KB SMEM) for <=8 cols; 32 rows/CTA (13.3 KB) for 9..16
     const unsigned grid = static_cast<unsigned>((n_out + WARPS * 16 - 1) / (WARPS * 16));
     q8_imma_m16n8k32_kernel<NCOLS, WARPS><<<grid, WARPS * 32, 0, s>>>(qs, d, x, y, n_in, n_out);
     return true;
@@ -263,7 +307,7 @@ inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y,
     }();
     static const int allow_head = [] {
         const char* v = std::getenv("STRATA_Q8_FAST_HEAD");
-        return v ? std::atoi(v) : 0;
+        return v ? std::atoi(v) : 1;
     }();
     static const int tc_on = [] {
         const char* v = std::getenv("STRATA_Q8_TC");
@@ -272,8 +316,17 @@ inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y,
     if (on <= 0 || n_in % 32 != 0 || ncols < 1 || ncols > 16) return false;
     if (n_out < 2048) return false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    if (tc_on > 0 && tc_arch_supported() && ncols >= 8) {
+    // Optimal Turing SM75 & Ampere dispatch:
+    // - n_out in (2560, 32768) (qkv/gate/q/hc_up): TC wins from C>=3 (431-461 GB/s)
+    // - n_out <= 2560 (out/shared_down) or >= 32768 (lm_head): subwarp RPB=4 wins C=1..4 (435-540 GB/s), TC wins C>=5 (up to 2.6x)
+    const int tc_min = (n_out > 2560 && n_out < 32768) ? 3 : 5;
+    if (tc_on > 0 && tc_arch_supported() && ncols >= tc_min) {
         switch (ncols) {
+            case 3:  return launch_tc<3>(qs, d, x, y, n_in, n_out, s);
+            case 4:  return launch_tc<4>(qs, d, x, y, n_in, n_out, s);
+            case 5:  return launch_tc<5>(qs, d, x, y, n_in, n_out, s);
+            case 6:  return launch_tc<6>(qs, d, x, y, n_in, n_out, s);
+            case 7:  return launch_tc<7>(qs, d, x, y, n_in, n_out, s);
             case 8:  return launch_tc<8>(qs, d, x, y, n_in, n_out, s);
             case 9:  return launch_tc<9>(qs, d, x, y, n_in, n_out, s);
             case 10: return launch_tc<10>(qs, d, x, y, n_in, n_out, s);

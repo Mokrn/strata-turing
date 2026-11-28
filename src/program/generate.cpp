@@ -14190,21 +14190,54 @@ int main(int argc, char** argv) {
                     }
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
-                const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
-                        std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
-                        moved.empty() ? nullptr : &moved);
-                for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
-                if (!saved) return false;
-                pool_topup();   // what the park took (and what moved out) is allocated again, in the background
-                for (size_t k = 0; k < n_st; ++k) {   // the later stages (or TP=2 GPU 1 peer session)
-                    const strata::core::OnDevice on(stage_dev(k));
-                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
-                    strata::core::SavedConversation part;
-                    if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
-                            std::move(stage_reuse[k]), &reused_bytes))
-                        return false;
-                    image.stage_images.push_back(std::move(part));
+                // Wave 4D: in TP=2 (or 2-stage) without STRATA_PARK_ASYNC, copy GPU 0 and GPU 1 concurrently
+                // over their two independent PCIe Gen3 x16 links (~2x faster conversation park).
+                static const bool park_par_tp2 = [] {
+                    const char* v = std::getenv("STRATA_PARK_TP2_PAR");
+                    return v == nullptr || v[0] != '0';
+                }();
+                if (park_par_tp2 && n_st == 1 && !park_async_env()) {
+                    strata::core::SavedConversation part0;
+                    std::string err1;
+                    size_t reused1 = 0;
+                    bool saved1 = false;
+                    const int dev1 = stage_dev(0);
+                    const strata::core::ConversationView view1{src.ids, src.imgs, cs.parts[0], src.cvec};
+                    const auto* ss1 = src.stage_sessions[0];
+                    const auto* draft1 = draft_of(0);
+                    std::thread th1([&] {
+                        const strata::core::OnDevice on(dev1);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { err1 = "stage sync failed"; return; }
+                        saved1 = strata::core::conversation_snapshot_save(part0, view1, *ss1, g, draft1, err1,
+                                std::move(stage_reuse[0]), &reused1);
+                    });
+                    const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                            std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
+                            moved.empty() ? nullptr : &moved);
+                    th1.join();
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                    if (!saved) return false;
+                    if (!saved1) { err = std::move(err1); return false; }
+                    reused_bytes += reused1;
+                    pool_topup();
+                    image.stage_images.push_back(std::move(part0));
+                } else {
+                    const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                            std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
+                            moved.empty() ? nullptr : &moved);
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                    if (!saved) return false;
+                    pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                    for (size_t k = 0; k < n_st; ++k) {   // the later stages (or TP=2 GPU 1 peer session)
+                        const strata::core::OnDevice on(stage_dev(k));
+                        if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                        const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+                        strata::core::SavedConversation part;
+                        if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
+                                std::move(stage_reuse[k]), &reused_bytes))
+                            return false;
+                        image.stage_images.push_back(std::move(part));
+                    }
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
@@ -18979,22 +19012,29 @@ int main(int argc, char** argv) {
             }
             if (incoming) {
                 const auto t0 = Clock::now();
-                if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
-                }
                 if (tp1_conv_split) {
-                    const strata::core::OnDevice on(tp1->dev);
-                    if (strata::core::conversation_snapshot_restore(incoming->stage_images[0], tp1->ss, g, nullptr, err) !=
-                        strata::core::ConversationRestore::restored) {
-                        std::printf("ERR restoring parked conversation (TP2 CUDA%d): %s\n", tp1->dev, err.c_str());
+                    // Wave 4D: restore GPU 0 and GPU 1 concurrently over their two independent PCIe Gen3 x16 links.
+                    std::string err1;
+                    bool ok1 = false, sync1_ok = false;
+                    std::thread th1([&] {
+                        const strata::core::OnDevice on(tp1->dev);
+                        ok1 = (strata::core::conversation_snapshot_restore(incoming->stage_images[0], tp1->ss, g, nullptr, err1) ==
+                               strata::core::ConversationRestore::restored);
+                        if (ok1) sync1_ok = (cudaDeviceSynchronize() == cudaSuccess);
+                    });
+                    const bool ok0 = (strata::core::conversation_snapshot_restore(*incoming, ss, g,
+                            use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) ==
+                        strata::core::ConversationRestore::restored);
+                    th1.join();
+                    if (!ok0) {
+                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
                         return 1;
                     }
-                    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR tp1 restore sync\n"); return 1; }
+                    if (!ok1) {
+                        std::printf("ERR restoring parked conversation (TP2 CUDA%d): %s\n", tp1->dev, err1.c_str());
+                        return 1;
+                    }
+                    if (!sync1_ok) { std::printf("ERR tp1 restore sync\n"); return 1; }
                 } else for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
                     const strata::core::OnDevice on(stages[i]->dev);
                     if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
