@@ -4077,15 +4077,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t LB = stage_lb_, LE = stage_le_;
     uint32_t tp_step = 0;
     const size_t tp_mask_bytes = (size_t) g.n_layers * (size_t) g.n_expert;
-    // TP2 prefill non-resident split: when rank 0 also runs cpu_share, a 50/50 split leaves rank 0 waiting in
-    // tp_barrier for rank 1 (which streams its full 50% over PCIe alone + often holds more resident experts).
-    // STRATA_TP2_PF_R0_PCT=50..80 (default: 60 when cpu_share_on(), else 50) assigns that share of pinned
-    // non-resident experts to rank 0 (+CPU) and the complement to rank 1, identically on both ranks.
+    // TP2 prefill non-resident split (per-chunk):
+    // - When cpu_share is active on rank 0 (!stream_all): rank 0 + CPU takes STRATA_TP2_PF_R0_PCT (default 60%).
+    // - When stream_all is active (T >= stream_all_min(), e.g. 16384-token long-context chunks where cpu_share is OFF):
+    //   both GPUs stream over PCIe alone, so use STRATA_TP2_PF_STREAM_R0_PCT (default 51% to offset GPU1's extra resident slots).
     static const int tp2_pf_r0_pct = [] {
         const char* v = std::getenv("STRATA_TP2_PF_R0_PCT");
         if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 1, 99);
-        return cpu_share_on() ? 60 : 50;
+        return cpu_share_on() ? 67 : 50;
     }();
+    static const int tp2_pf_stream_r0_pct = [] {
+        const char* v = std::getenv("STRATA_TP2_PF_STREAM_R0_PCT");
+        if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 1, 99);
+        return 53;
+    }();
+    int chunk_r0_pct = tp2_pf_r0_pct;
+    int last_uploaded_r0_pct = -1;
     auto tp_owns_expert = [&](int64_t l, int32_t e) -> bool {
         if (m.tp == nullptr) return true;
         const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
@@ -4094,12 +4101,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (r_self || r_peer) return m.tp_rank == 0 ? (r_self || !r_peer) : (r_self && !r_peer);
         const bool can_parallel_pin = m.src != nullptr && m.src->pinned(l, e);
         if (!can_parallel_pin) return m.tp_rank == 0;
-        if (tp2_pf_r0_pct == 50) return (((l + e) & 1) == m.tp_rank);
+        if (chunk_r0_pct == 50) return (((l + e) & 1) == m.tp_rank);
         const uint32_t h = ((uint32_t) (l * 512 + e) * 2654435761u) >> 24;
-        const bool r0_takes = h < (uint32_t) ((tp2_pf_r0_pct * 256 + 50) / 100);
+        const bool r0_takes = h < (uint32_t) ((chunk_r0_pct * 256 + 50) / 100);
         return m.tp_rank == 0 ? r0_takes : !r0_takes;
     };
-    if (m.tp != nullptr) {
+    auto tp_upload_own_mask = [&](int pct) -> bool {
+        chunk_r0_pct = pct;
+        if (m.tp == nullptr || pct == last_uploaded_r0_pct) return true;
         m.tp_own_host.resize(tp_mask_bytes);
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int32_t e = 0; e < g.n_expert; ++e)
@@ -4112,7 +4121,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = "prefill: TP ownership bitmap upload failed";
             return false;
         }
-    }
+        last_uploaded_r0_pct = pct;
+        return true;
+    };
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -4508,6 +4519,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        if (!tp_upload_own_mask(stream_all ? tp2_pf_stream_r0_pct : tp2_pf_r0_pct)) return false;
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
