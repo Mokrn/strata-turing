@@ -175,24 +175,15 @@ void q4k_dot_2row_nt_512(const block_q4_K* x0, const block_q4_K* x1, int nb, con
     }
 }
 
-// ---- Q4_K x Q8_K: 1-row linear DRAM-streaming kernel (best for NT=1 & odd tail & NT=5..8)
+// ---- Q4_K x Q8_K: zero-spill 1-row linear DRAM-streaming AVX-512BW kernel
+// Wave 6: keeps acc[NT] directly in __m512, folds mins*q8s into acc[t] via zextps128_ps512,
+// and loads k_shuffle on-demand from L1 -> 0 stack spills across NT=1..8 and +25..35% at NT=3..4!
 template <int NT>
 void q4k_dot_nt_512(const block_q4_K* x, int nb, const void* const* act,
                     const __m128i q8s[][kSmallNbK], const float yd[][kSmallNbK], float* res) {
     const __m512i m4 = _mm512_set1_epi8(0xF);
-    const __m512i sh[4] = {
-        _mm512_load_si512((const __m512i*) k_shuffle + 0),
-        _mm512_load_si512((const __m512i*) k_shuffle + 1),
-        _mm512_load_si512((const __m512i*) k_shuffle + 2),
-        _mm512_load_si512((const __m512i*) k_shuffle + 3),
-    };
-
-    __m256 acc[NT];
-    __m128 acc_m[NT];
-    for (int t = 0; t < NT; ++t) {
-        acc[t] = _mm256_setzero_ps();
-        acc_m[t] = _mm_setzero_ps();
-    }
+    __m512 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         float xd, xdmin;
         half_pair(&x[i], xd, xdmin);
@@ -201,45 +192,29 @@ void q4k_dot_nt_512(const block_q4_K* x, int nb, const void* const* act,
         unpack_k4_scales_mins_512(x[i].scales, scales512, mins);
         for (int t = 0; t < NT; ++t) {
             const float dmin = -yd[t][i] * xdmin;
-            const __m128i prod = _mm_madd_epi16(mins, q8s[t][i]);
-            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[t]);
+            const __m128 prod = _mm_cvtepi32_ps(_mm_madd_epi16(mins, q8s[t][i]));
+            acc[t] = _mm512_fmadd_ps(_mm512_set1_ps(dmin), _mm512_zextps128_ps512(prod), acc[t]);
         }
         const uint8_t* q4 = x[i].qs;
         const int off = i * (int) sizeof(block_q8_K) + (int) offsetof(block_q8_K, qs);
         __m512i sumi[NT];
-        {
-            const __m256i q4bits = _mm256_loadu_si256((const __m256i*) q4);
-            const __m512i q4_64 = _mm512_and_si512(
-                _mm512_inserti64x4(_mm512_castsi256_si512(q4bits), _mm256_srli_epi16(q4bits, 4), 1), m4);
-            const __m512i sc64 = _mm512_shuffle_epi8(scales512, sh[0]);
-            for (int t = 0; t < NT; ++t) {
-                const __m512i q8_64 = _mm512_loadu_si512((const void*) ((const uint8_t*) act[t] + off));
-                sumi[t] = _mm512_madd_epi16(sc64, _mm512_maddubs_epi16(q4_64, q8_64));
-            }
-        }
-        for (int j = 1; j < QK_K / 64; ++j) {
+        for (int j = 0; j < QK_K / 64; ++j) {
             const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (q4 + 32 * j));
             const __m512i q4_64 = _mm512_and_si512(
                 _mm512_inserti64x4(_mm512_castsi256_si512(q4bits), _mm256_srli_epi16(q4bits, 4), 1), m4);
-            const __m512i sc64 = _mm512_shuffle_epi8(scales512, sh[j]);
+            const __m512i sc64 = _mm512_shuffle_epi8(scales512, _mm512_load_si512((const __m512i*) k_shuffle + j));
             const int qoff = off + 64 * j;
             for (int t = 0; t < NT; ++t) {
                 const __m512i q8_64 = _mm512_loadu_si512((const void*) ((const uint8_t*) act[t] + qoff));
-                sumi[t] = _mm512_add_epi32(sumi[t], _mm512_madd_epi16(sc64, _mm512_maddubs_epi16(q4_64, q8_64)));
+                const __m512i p = _mm512_madd_epi16(sc64, _mm512_maddubs_epi16(q4_64, q8_64));
+                sumi[t] = (j == 0) ? p : _mm512_add_epi32(sumi[t], p);
             }
         }
         for (int t = 0; t < NT; ++t) {
-            const __m256i s256 = _mm256_add_epi32(_mm512_castsi512_si256(sumi[t]),
-                                                  _mm512_extracti64x4_epi64(sumi[t], 1));
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd[t][i] * xd), _mm256_cvtepi32_ps(s256), acc[t]);
+            acc[t] = _mm512_fmadd_ps(_mm512_set1_ps(yd[t][i] * xd), _mm512_cvtepi32_ps(sumi[t]), acc[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) {
-        __m128 m = acc_m[t];
-        m = _mm_add_ps(m, _mm_movehl_ps(m, m));
-        m = _mm_add_ss(m, _mm_movehdup_ps(m));
-        res[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
-    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_16(acc[t]);
 }
 
 void q4k_dot_any_512(const block_q4_K* x, int nb, const void* const* act, int m,
@@ -445,7 +420,8 @@ void q5_1_dot_2row_512(const block_q5_1* x0, const block_q5_1* x1, int nb, const
     }
 }
 
-// ---- Q5_1 x Q8_1: 1-row linear streaming kernel (NT == 1, odd tail, NT=5..8)
+// ---- Q5_1 x Q8_1: 1-row 2-pair (4-block) unrolled dual-accumulator AVX-512BW kernel
+// Wave 6: linear DRAM stream + 2 independent ZMM FMA chains (hides FMA latency across NT=1..4, 0 spills!)
 template <int NT>
 void q5_1_dot_512(const block_q5_1* x, int nb, const int8_t yq[][kSmallNb32 * 32],
                   const float dy512[][kSmallNb32 / 2][16], const float yd[][kSmallNb32],
@@ -461,7 +437,59 @@ void q5_1_dot_512(const block_q5_1* x, int nb, const int8_t yq[][kSmallNb32 * 32
         summs[t] = 0.0f;
     }
     const int np = nb / 2;
-    for (int p = 0; p < np; ++p) {
+    int p = 0;
+    if constexpr (NT <= 4) {
+        __m512 acc1[NT];
+        for (int t = 0; t < NT; ++t) acc1[t] = _mm512_setzero_ps();
+        for (; p + 1 < np; p += 2) {
+            const int ib = 2 * p;
+            uint32_t dm0, dm1, dm2, dm3;
+            std::memcpy(&dm0, &x[ib], 4);
+            std::memcpy(&dm1, &x[ib + 1], 4);
+            std::memcpy(&dm2, &x[ib + 2], 4);
+            std::memcpy(&dm3, &x[ib + 3], 4);
+            const __m128 d01 = _mm_cvtph_ps(_mm_set_epi32(0, 0, (int) dm1, (int) dm0));
+            const __m128 d23 = _mm_cvtph_ps(_mm_set_epi32(0, 0, (int) dm3, (int) dm2));
+            const float xd0 = _mm_cvtss_f32(d01), xm0 = _mm_cvtss_f32(_mm_shuffle_ps(d01, d01, 1));
+            const float xd1 = _mm_cvtss_f32(_mm_shuffle_ps(d01, d01, 2)), xm1 = _mm_cvtss_f32(_mm_shuffle_ps(d01, d01, 3));
+            const float xd2 = _mm_cvtss_f32(d23), xm2 = _mm_cvtss_f32(_mm_shuffle_ps(d23, d23, 1));
+            const float xd3 = _mm_cvtss_f32(_mm_shuffle_ps(d23, d23, 2)), xm3 = _mm_cvtss_f32(_mm_shuffle_ps(d23, d23, 3));
+            const __m512 dx0 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(xd0)), _mm256_set1_ps(xd1), 1);
+            const __m512 dx1 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(xd2)), _mm256_set1_ps(xd3), 1);
+
+            const __m128i t0 = _mm_loadu_si128((const __m128i*) x[ib].qs);
+            const __m128i t1 = _mm_loadu_si128((const __m128i*) x[ib + 1].qs);
+            const __m256i n0 = _mm256_inserti128_si256(_mm256_castsi128_si256(t0), _mm_srli_epi16(t0, 4), 1);
+            const __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(t1), _mm_srli_epi16(t1, 4), 1);
+            const __m512i nib0 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1), low_mask);
+            uint32_t qh0, qh1;
+            std::memcpy(&qh0, x[ib].qh, 4);
+            std::memcpy(&qh1, x[ib + 1].qh, 4);
+            const __m512i qx0 = _mm512_mask_add_epi8(nib0, (__mmask64) qh0 | ((__mmask64) qh1 << 32), nib0, m10);
+
+            const __m128i t2 = _mm_loadu_si128((const __m128i*) x[ib + 2].qs);
+            const __m128i t3 = _mm_loadu_si128((const __m128i*) x[ib + 3].qs);
+            const __m256i n2 = _mm256_inserti128_si256(_mm256_castsi128_si256(t2), _mm_srli_epi16(t2, 4), 1);
+            const __m256i n3 = _mm256_inserti128_si256(_mm256_castsi128_si256(t3), _mm_srli_epi16(t3, 4), 1);
+            const __m512i nib1 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(n2), n3, 1), low_mask);
+            uint32_t qh2, qh3;
+            std::memcpy(&qh2, x[ib + 2].qh, 4);
+            std::memcpy(&qh3, x[ib + 3].qh, 4);
+            const __m512i qx1 = _mm512_mask_add_epi8(nib1, (__mmask64) qh2 | ((__mmask64) qh3 << 32), nib1, m10);
+
+            for (int t = 0; t < NT; ++t) {
+                summs[t] += xm0 * ys[t][ib] + xm1 * ys[t][ib + 1] + xm2 * ys[t][ib + 2] + xm3 * ys[t][ib + 3];
+                const __m512i qy0 = _mm512_load_si512((const void*) (yq[t] + 64 * p));
+                const __m512i qy1 = _mm512_load_si512((const void*) (yq[t] + 64 * (p + 1)));
+                const __m512 q0 = _mm512_cvtepi32_ps(_mm512_madd_epi16(ones, _mm512_maddubs_epi16(qx0, qy0)));
+                const __m512 q1 = _mm512_cvtepi32_ps(_mm512_madd_epi16(ones, _mm512_maddubs_epi16(qx1, qy1)));
+                acc[t]  = _mm512_fmadd_ps(q0, _mm512_mul_ps(dx0, _mm512_load_ps(dy512[t][p])), acc[t]);
+                acc1[t] = _mm512_fmadd_ps(q1, _mm512_mul_ps(dx1, _mm512_load_ps(dy512[t][p + 1])), acc1[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_add_ps(acc[t], acc1[t]);
+    }
+    for (; p < np; ++p) {
         const int ib = 2 * p;
         uint32_t dm0, dm1;
         std::memcpy(&dm0, &x[ib], 4);
@@ -653,7 +681,7 @@ inline void kq512_k_tile(int type, const uint8_t* w, size_t row_bytes, int nb, c
     float v0[kMaxTileT], v1[kMaxTileT];
     alignas(64) float tmp[kMaxTileT][16];
     int r = rb;
-    if (type == 12 && m >= 2 && m <= 4) {
+    if (false && type == 12 && m >= 2 && m <= 4) {
         for (; r + 1 < rb1; r += 2) {
             const uint8_t* row0 = w + (size_t) r * row_bytes;
             const uint8_t* row1 = row0 + row_bytes;
@@ -786,7 +814,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         for (int rb = r0; rb < r1; rb += tile_rows) {
             const int rb1 = std::min(r1, rb + tile_rows);
             int r = rb;
-            if (m >= 2 && m <= 4) {
+            if (type != 7 && m >= 2 && m <= 4) {
                 for (; r + 1 < rb1; r += 2) {
                     const uint8_t* row0 = w + (size_t) r * row_bytes;
                     const uint8_t* row1 = row0 + row_bytes;

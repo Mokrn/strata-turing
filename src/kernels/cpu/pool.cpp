@@ -843,6 +843,29 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    {
+        // Wave 6C: compute per-thread speed weights (145 for a solo physical core vs 100 for SMT siblings).
+        // tid=0 is host (when host_works_), tid=1..n_ are workers 0..n_-1.
+        const int nt_tot = n_ + (host_works_ ? 1 : 0);
+        auto phys_of = [&](int cpu) -> long {
+            for (const auto& info : layout_) if (info.cpu == cpu) return info.core;
+            return -1;
+        };
+        std::vector<long> pcores((size_t) nt_tot, -1);
+        int idx = 0;
+        if (host_works_) pcores[(size_t) idx++] = pin ? phys_of(topo_.host_core) : -1;
+        for (int i = 0; i < n_; ++i)
+            pcores[(size_t) idx++] = (pin && i < (int) topo_.worker_cores.size()) ? phys_of(topo_.worker_cores[(size_t) i]) : -1;
+        fused_tw_cum_.resize((size_t) nt_tot + 1, 0);
+        for (int t = 0; t < nt_tot; ++t) {
+            int sibs = 0;
+            if (pcores[(size_t) t] >= 0) {
+                for (int u = 0; u < nt_tot; ++u) if (pcores[(size_t) u] == pcores[(size_t) t]) ++sibs;
+            }
+            const int64_t tw = (sibs == 1) ? 145 : 100;
+            fused_tw_cum_[(size_t) t + 1] = fused_tw_cum_[(size_t) t] + tw;
+        }
+    }
     // STRATA_NUMA_SPLIT: decided here, before any worker starts (a worker counts into its slice's `parked` from its
     // first instruction), and never revised.  Unset: the plan stays empty and nothing below runs.
     NumaSplitPlan plan;
@@ -1560,11 +1583,45 @@ void ExpertPool::drain_fused_multi(int tid, int nt_total, uint32_t epoch, bool i
         while (fused_act_done_.load(std::memory_order_acquire) != (uint32_t) fused_act_need_) strata_cpu_pause();
     }
 
-    // Cap active P5 threads to p5_tot so tid=0 (host) gets 1 full group at E=1 and extra groups spread across CCDs.
+    // Wave 6C: work-weighted partitioning across mixed mjobs_[e].nt AND heterogeneous solo-vs-SMT cores.
+    // STRATA_POOL_WEIGHTED=0 restores uniform slicing for A/B testing.
+    static const bool weighted_env = [] {
+        const char* v = std::getenv("STRATA_POOL_WEIGHTED");
+        return v == nullptr || v[0] != '0';
+    }();
+    int64_t exp_c[kMaxSplitMulti];
+    int64_t cum_w[kMaxSplitMulti + 1];
+    cum_w[0] = 0;
+    for (int e = 0; e < nb; ++e) {
+        const int nt_e = mjobs_[e].nt;
+        const int64_t c = nt_e <= 0 ? 0 : (weighted_env ? (100 + 8 * (int64_t) (nt_e - 1)) : 100);
+        exp_c[e] = c;
+        cum_w[e + 1] = cum_w[e] + c;
+    }
+    const int64_t w_tot_unit = cum_w[nb];
+    const bool use_tw = weighted_env && (int) fused_tw_cum_.size() == nt_total + 1;
+
+    auto weighted_bound = [&](int t, int nt_use, int64_t units_per) -> int64_t {
+        if (t <= 0 || w_tot_unit <= 0) return 0;
+        if (t >= nt_use) return (int64_t) nb * units_per;
+        const int64_t tw_num = use_tw ? fused_tw_cum_[(size_t) t] : (int64_t) t;
+        const int64_t tw_den = use_tw ? fused_tw_cum_[(size_t) nt_use] : (int64_t) nt_use;
+        const int64_t w_total = w_tot_unit * units_per;
+        const int64_t target = (tw_num * w_total) / tw_den;
+        int e = 0;
+        while (e + 1 < nb && cum_w[e + 1] * units_per <= target) ++e;
+        if (exp_c[e] <= 0) return (int64_t) e * units_per;
+        int64_t lu = (target - cum_w[e] * units_per) / exp_c[e];
+        if (lu < 0) lu = 0;
+        if (lu > units_per) lu = units_per;
+        return (int64_t) e * units_per + lu;
+    };
+
+    // Cap active P5 threads to p5_tot so tid=0 (host) gets full groups at E=1.
     const int nt_p5 = nt_total < p5_tot ? nt_total : p5_tot;
-    if (tid < nt_p5) {
-        const int g0 = (int) (((int64_t) tid * p5_tot) / nt_p5);
-        const int g1 = (int) (((int64_t) (tid + 1) * p5_tot) / nt_p5);
+    if (tid < nt_p5 && w_tot_unit > 0) {
+        const int g0 = (int) weighted_bound(tid, nt_p5, p5_per);
+        const int g1 = (int) weighted_bound(tid + 1, nt_p5, p5_per);
         for (int g = g0; g < g1; ) {
             const int e = g / p5_per;
             const int e_end = (e + 1) * p5_per;
@@ -1595,25 +1652,26 @@ void ExpertPool::drain_fused_multi(int tid, int nt_total, uint32_t epoch, bool i
     }
 
     const int H = (int) f.n_embd;
-    const int64_t p6_tot = (int64_t) nb * H;
-    const int64_t row0 = ((int64_t) tid * p6_tot) / nt_total;
-    const int64_t row1 = ((int64_t) (tid + 1) * p6_tot) / nt_total;
-    for (int64_t r = row0; r < row1; ) {
-        const int e = (int) (r / H);
-        const int64_t e_end = (int64_t) (e + 1) * H;
-        const int64_t r_stop = row1 < e_end ? row1 : e_end;
-        const int lr0 = (int) (r - (int64_t) e * H);
-        const int lr1 = (int) (r_stop - (int64_t) e * H);
-        const ExpertJobMulti& j = mjobs_[e];
-        if (j.nt > 0) {
-            const NativeFmt& jf = j.fmt != nullptr ? *j.fmt : f;
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            const void* hq[MAXT];
-            for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-            if (inv) native_down_rows_invariant(jf, j.blob, hq, j.nt, j.out, lr0, lr1);
-            else native_down_rows(jf, j.blob, hq, j.nt, j.out, lr0, lr1);
+    if (w_tot_unit > 0) {
+        const int64_t row0 = weighted_bound(tid, nt_total, H);
+        const int64_t row1 = weighted_bound(tid + 1, nt_total, H);
+        for (int64_t r = row0; r < row1; ) {
+            const int e = (int) (r / H);
+            const int64_t e_end = (int64_t) (e + 1) * H;
+            const int64_t r_stop = row1 < e_end ? row1 : e_end;
+            const int lr0 = (int) (r - (int64_t) e * H);
+            const int lr1 = (int) (r_stop - (int64_t) e * H);
+            const ExpertJobMulti& j = mjobs_[e];
+            if (j.nt > 0) {
+                const NativeFmt& jf = j.fmt != nullptr ? *j.fmt : f;
+                SplitBufMulti& sb = split_multi_[(size_t) e];
+                const void* hq[MAXT];
+                for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+                if (inv) native_down_rows_invariant(jf, j.blob, hq, j.nt, j.out, lr0, lr1);
+                else native_down_rows(jf, j.blob, hq, j.nt, j.out, lr0, lr1);
+            }
+            r = r_stop;
         }
-        r = r_stop;
     }
 
     if (is_host) {

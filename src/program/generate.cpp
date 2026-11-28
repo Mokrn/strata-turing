@@ -14194,7 +14194,7 @@ int main(int argc, char** argv) {
                 // over their two independent PCIe Gen3 x16 links (~2x faster conversation park).
                 static const bool park_par_tp2 = [] {
                     const char* v = std::getenv("STRATA_PARK_TP2_PAR");
-                    return v == nullptr || v[0] != '0';
+                    return v != nullptr && v[0] == '1';
                 }();
                 if (park_par_tp2 && n_st == 1 && !park_async_env()) {
                     strata::core::SavedConversation part0;

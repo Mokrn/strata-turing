@@ -405,6 +405,7 @@ private:
     int fused_p5_per_ = 0;
     const SplitPreAct* pre_act_ = nullptr;
     int fused_act_need_ = 0;
+    std::vector<int64_t> fused_tw_cum_;   // Wave 6C: per-thread cumulative speed weights (145 solo core, 100 SMT sibling)
     alignas(64) std::atomic<uint32_t> fused_act_done_{0};
     alignas(64) std::atomic<uint32_t> fused_p5_done_{0};
     alignas(64) std::atomic<uint32_t> fused_p5_go_{0};
