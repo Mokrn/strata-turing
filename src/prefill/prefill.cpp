@@ -4077,6 +4077,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t LB = stage_lb_, LE = stage_le_;
     uint32_t tp_step = 0;
     const size_t tp_mask_bytes = (size_t) g.n_layers * (size_t) g.n_expert;
+    // TP2 prefill non-resident split: when rank 0 also runs cpu_share, a 50/50 split leaves rank 0 waiting in
+    // tp_barrier for rank 1 (which streams its full 50% over PCIe alone + often holds more resident experts).
+    // STRATA_TP2_PF_R0_PCT=50..80 (default: 60 when cpu_share_on(), else 50) assigns that share of pinned
+    // non-resident experts to rank 0 (+CPU) and the complement to rank 1, identically on both ranks.
+    static const int tp2_pf_r0_pct = [] {
+        const char* v = std::getenv("STRATA_TP2_PF_R0_PCT");
+        if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 1, 99);
+        return cpu_share_on() ? 60 : 50;
+    }();
     auto tp_owns_expert = [&](int64_t l, int32_t e) -> bool {
         if (m.tp == nullptr) return true;
         const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
@@ -4084,7 +4093,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const bool r_peer = m.tp_peer_res != nullptr && m.tp_peer_res[idx] >= 0;
         if (r_self || r_peer) return m.tp_rank == 0 ? (r_self || !r_peer) : (r_self && !r_peer);
         const bool can_parallel_pin = m.src != nullptr && m.src->pinned(l, e);
-        return can_parallel_pin ? (((l + e) & 1) == m.tp_rank) : (m.tp_rank == 0);
+        if (!can_parallel_pin) return m.tp_rank == 0;
+        if (tp2_pf_r0_pct == 50) return (((l + e) & 1) == m.tp_rank);
+        const uint32_t h = ((uint32_t) (l * 512 + e) * 2654435761u) >> 24;
+        const bool r0_takes = h < (uint32_t) ((tp2_pf_r0_pct * 256 + 50) / 100);
+        return m.tp_rank == 0 ? r0_takes : !r0_takes;
     };
     if (m.tp != nullptr) {
         m.tp_own_host.resize(tp_mask_bytes);

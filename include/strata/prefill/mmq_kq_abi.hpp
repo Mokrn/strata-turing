@@ -15,6 +15,7 @@ extern "C" {
 typedef int (*strata_kq_abi_fn)();
 typedef int (*strata_kq_init_fn)(int device);
 typedef int (*strata_kq_run_fn)(int device, int ggml_type, const void* mmq_args, void* stream);
+typedef int (*strata_kq_run_tab_fn)(int device, int ggml_type, const void* mmq_args, const void* tab_ptrs, void* stream);
 }
 
 // the engine's side (src/prefill/mmq_kq_loader.cpp)
@@ -25,6 +26,9 @@ bool wanted();
 bool available();
 /// One product on the current GPU: 0 = launched, else an error (-1: no library or not this type).
 int run(int ggml_type, const void* mmq_args, void* stream);
+/// Pointer-table direct MMQ in strata_kq (Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0).
+bool tab_available();
+int run_tab(int ggml_type, const void* mmq_args, const void* tab_ptrs, void* stream);
 /// sizeof(mmq_args) on the engine's side (moe_mmq.cu), checked against the library's.
 int abi_args_size();
 }  // namespace strata::prefill::mmq::kq

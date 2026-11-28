@@ -29,6 +29,7 @@ namespace {
 struct Lib {
     bool ok = false;
     strata_kq_run_fn run = nullptr;
+    strata_kq_run_tab_fn run_tab = nullptr;
 };
 
 std::string own_folder() {
@@ -71,6 +72,7 @@ Lib open_lib() {
     const auto abi = (strata_kq_abi_fn) sym(h, "strata_kq_abi");
     const auto init = (strata_kq_init_fn) sym(h, "strata_kq_init");
     L.run = (strata_kq_run_fn) sym(h, "strata_kq_run");
+    L.run_tab = (strata_kq_run_tab_fn) sym(h, "strata_kq_run_tab");
     if (abi == nullptr || init == nullptr || L.run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
         abi() % 100000 != abi_args_size()) {
         std::fprintf(stderr, "strata: K-quant prompt kernels: %s is from another engine version - these experts take "
@@ -119,6 +121,14 @@ int run(int type, const void* args, void* stream) {
     int dev = 0;
     cudaGetDevice(&dev);
     return lib().ok ? lib().run(dev, type, args, stream) : -1;
+}
+
+bool tab_available() { return wanted() && lib().ok && lib().run_tab != nullptr; }
+
+int run_tab(int type, const void* args, const void* tab_ptrs, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return (lib().ok && lib().run_tab != nullptr) ? lib().run_tab(dev, type, args, tab_ptrs, stream) : -1;
 }
 
 }  // namespace strata::prefill::mmq::kq

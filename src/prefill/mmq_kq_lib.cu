@@ -7,6 +7,7 @@
 // CUDA runtime; it works in the engine's context on the stream it is given.
 #include "common.cuh"
 #include "mmq.cuh"
+#include "moe_mmq_tab.cuh"
 
 #include "strata/prefill/mmq_kq_abi.hpp"
 
@@ -56,5 +57,30 @@ STRATA_KQ_EXPORT int strata_kq_run(int device, int type, const void* args, void*
         case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
         default: return -1;
     }
+    return (int) cudaGetLastError();
+}
+
+
+namespace strata::prefill::mmq {
+template bool mul_mat_q_tab_case<GGML_TYPE_Q8_0>(ggml_backend_cuda_context&, const mmq_args&, const mmq_x_tab&, cudaStream_t);
+}
+
+STRATA_KQ_EXPORT int strata_kq_run_tab(int device, int type, const void* args, const void* tab_ptrs, void* stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return -1;
+    if (cudaSetDevice(device) != cudaSuccess) return (int) cudaGetLastError();
+    ggml_backend_cuda_context& ctx = *ctx_for(device);
+    const mmq_args& a = *(const mmq_args*) args;
+    const strata::prefill::mmq::mmq_x_tab& tab = *(const strata::prefill::mmq::mmq_x_tab*) tab_ptrs;
+    const cudaStream_t s = (cudaStream_t) stream;
+    bool ok = false;
+    switch ((ggml_type) type) {
+        case GGML_TYPE_Q4_K: ok = strata::prefill::mmq::mul_mat_q_tab_case<GGML_TYPE_Q4_K>(ctx, a, tab, s); break;
+        case GGML_TYPE_Q5_K: ok = strata::prefill::mmq::mul_mat_q_tab_case<GGML_TYPE_Q5_K>(ctx, a, tab, s); break;
+        case GGML_TYPE_Q5_1: ok = strata::prefill::mmq::mul_mat_q_tab_case<GGML_TYPE_Q5_1>(ctx, a, tab, s); break;
+        case GGML_TYPE_Q6_K: ok = strata::prefill::mmq::mul_mat_q_tab_case<GGML_TYPE_Q6_K>(ctx, a, tab, s); break;
+        case GGML_TYPE_Q8_0: ok = strata::prefill::mmq::mul_mat_q_tab_case<GGML_TYPE_Q8_0>(ctx, a, tab, s); break;
+        default: return -1;
+    }
+    if (!ok) return -2;
     return (int) cudaGetLastError();
 }
