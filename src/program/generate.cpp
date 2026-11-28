@@ -9814,8 +9814,9 @@ int main(int argc, char** argv) {
         const int64_t later_r1 = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
         const char* tp2_h_env = std::getenv("STRATA_MTP_HEAD_TP2");
         const bool mtp_q4_head = (o.mtp_q4 == "all" || o.mtp_q4 == "head");
-        const int64_t mtp_peer1_b = (!o.mtp.empty() && mtp_q4_head && o.pipeline_windows <= 0 &&
-                                     (tp2_h_env == nullptr || tp2_h_env[0] != '0')) ? (78LL << 20) : 0LL;
+        const int64_t mtp_peer1_b = (!o.mtp.empty() && o.pipeline_windows <= 0 &&
+                                     (tp2_h_env == nullptr || tp2_h_env[0] != '0'))
+                                        ? (mtp_q4_head ? (78LL << 20) : (148LL << 20)) : 0LL;
         const int64_t reserve1 = (((int64_t) std::max<int64_t>(later_r1, 384) + 128) << 20) + mtp_peer1_b;
         const int64_t room1 = (int64_t) fb1 > reserve1 ? (int64_t) fb1 - reserve1 : 0;
         if (!profile_all.empty()) {
@@ -13807,7 +13808,7 @@ int main(int argc, char** argv) {
 #else
         constexpr bool ckpt_default_build = true;
 #endif
-        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && !tp1 && park_ckpt_bytes > 0;
+        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
         auto segpool_kick = [&] {
@@ -14173,7 +14174,7 @@ int main(int argc, char** argv) {
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
                 // (the ones this request drops refill the pool right after); what is left goes back
                 std::vector<ConvCheckpoint> storage;
-                if (ckpt_pool.on() && n_st == 0)
+                if (ckpt_pool.on() && (n_st == 0 || tp1 != nullptr))
                     for (size_t k = 0; k <= view.checkpoints.size(); ++k) {
                         ConvCheckpoint c = ckpt_pool.take();
                         if (c.gdn.empty()) break;
@@ -14233,9 +14234,19 @@ int main(int argc, char** argv) {
                         if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
                         const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
                         strata::core::SavedConversation part;
-                        if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
-                                std::move(stage_reuse[k]), &reused_bytes))
-                            return false;
+                        std::vector<ConvCheckpoint> storage_k;
+                        if (ckpt_pool.on() && tp1 != nullptr)
+                            for (size_t j = 0; j <= view_k.checkpoints.size(); ++j) {
+                                ConvCheckpoint c = ckpt_pool.take();
+                                if (c.gdn.empty()) break;
+                                ++ck_from_pool;
+                                storage_k.push_back(std::move(c));
+                            }
+                        const bool saved_k = strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
+                                std::move(stage_reuse[k]), &reused_bytes, storage_k.empty() ? nullptr : &storage_k);
+                        for (ConvCheckpoint& c : storage_k) ckpt_pool.give(std::move(c));
+                        if (!saved_k) return false;
+                        pool_topup();
                         image.stage_images.push_back(std::move(part));
                     }
                 }

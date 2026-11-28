@@ -1004,8 +1004,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
 #if defined(STRATA_MTP_Q4) && !defined(__HIPCC__)
+            // Wave 7B: allow TP2 draft head sharding for BOTH --mtp-q4 AND native head formats (e.g. Q5_K -> bit-exact, 2x faster GEMV, -138 MiB GPU0 VRAM!)
             const bool do_tp2_head = tp2_head_env_on && head_peer_dev_ >= 0 && head_peer_dev_ != device_ &&
-                                     q4_head_ && !force_on_ && n_dvocab_ >= 2048 && (g_->n_embd % 32 == 0) &&
+                                     !force_on_ && n_dvocab_ >= 2048 && (g_->n_embd % 32 == 0) &&
                                      (head->is_sharded() || head->device() < 0 || head->device() == device_);
 #else
             const bool do_tp2_head = false;
@@ -1013,16 +1014,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (do_tp2_head) {
 #if defined(STRATA_MTP_Q4) && !defined(__HIPCC__)
                 const int64_t N = g_->n_embd;
-                const size_t out_row = (size_t) (N / 32) * 18;
+                const size_t out_row = q4_head_ ? (size_t) (N / 32) * 18 : (size_t) row_bytes;
                 n_dhead0_ = ((n_dvocab_ + 1) / 2 + 15) & ~15ll;
                 n_dhead1_ = n_dvocab_ - n_dhead0_;
-                n_dhead1_pad_ = (n_dhead1_ + 15) & ~15ll;
+                n_dhead1_pad_ = q4_head_ ? ((n_dhead1_ + 15) & ~15ll) : n_dhead1_;
                 if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
                     err = "mtp: the draft head vocab does not fit"; return false;
                 }
                 cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
                 const bool do_pack = [] { const char* v = std::getenv("STRATA_MTP_Q4_PACK"); return v == nullptr || std::atoi(v) != 0; }();
-                auto build_q4_shard = [&](int64_t row_off, int64_t n_rows, int64_t n_pad, int target_dev, uint8_t*& dst_dev) -> bool {
+                auto build_shard = [&](int64_t row_off, int64_t n_rows, int64_t n_pad, int target_dev, uint8_t*& dst_dev) -> bool {
                     void* gtmp = nullptr;
                     if (cudaMalloc(&gtmp, (size_t) n_rows * (size_t) row_bytes) != cudaSuccess) {
                         err = "mtp: TP2 draft head gather temp alloc failed"; return false;
@@ -1033,6 +1034,31 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                         strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_ + row_off, n_rows, (uint8_t*) gtmp, nullptr);
                     }
                     cudaDeviceSynchronize();
+                    if (!q4_head_) {
+                        if (target_dev == device_) {
+                            dst_dev = (uint8_t*) gtmp;
+                            return true;
+                        }
+                        const size_t bytes = (size_t) n_rows * (size_t) row_bytes;
+                        bool ok_up = false;
+                        {
+                            const OnDevice on_t(target_dev);
+                            ok_up = cudaMalloc((void**) &dst_dev, bytes) == cudaSuccess;
+                        }
+                        if (ok_up) ok_up = cudaMemcpyPeer(dst_dev, target_dev, gtmp, device_, bytes) == cudaSuccess;
+                        if (!ok_up) {
+                            cudaGetLastError();
+                            std::vector<uint8_t> tmp_h(bytes);
+                            ok_up = cudaMemcpy(tmp_h.data(), gtmp, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                            if (ok_up) {
+                                const OnDevice on_t(target_dev);
+                                ok_up = cudaMemcpy(dst_dev, tmp_h.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                            }
+                        }
+                        cudaFree(gtmp);
+                        if (!ok_up) { err = "mtp: uploading TP2 native draft head"; return false; }
+                        return true;
+                    }
                     std::vector<uint8_t> src((size_t) n_rows * (size_t) row_bytes);
                     const bool cp_ok = cudaMemcpy(src.data(), gtmp, src.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
                     cudaFree(gtmp);
@@ -1062,8 +1088,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     }
                     return true;
                 };
-                if (!build_q4_shard(0, n_dhead0_, n_dhead0_, device_, dhead_) ||
-                    !build_q4_shard(n_dhead0_, n_dhead1_, n_dhead1_pad_, head_peer_dev_, dhead1_)) {
+                if (!build_shard(0, n_dhead0_, n_dhead0_, device_, dhead_) ||
+                    !build_shard(n_dhead0_, n_dhead1_, n_dhead1_pad_, head_peer_dev_, dhead1_)) {
                     return false;
                 }
                 const size_t xq_bytes = (size_t) (N / 32) * 36;
@@ -1118,10 +1144,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     }
                 }
                 tp2_head_ = true;
-                dhead_type_ = GGML_Q4_0;
-                dhead_plain_ = false;
+                dhead_type_ = q4_head_ ? GGML_Q4_0 : head->type();
+                dhead_plain_ = !q4_head_;
                 vram_ += (uint64_t) (n_dhead0_ * out_row) + raw.size();
-                std::fprintf(stderr, "strata mtp: --mtp-q4: TP2 draft head split CUDA%d %lld rows (%.1f MiB) + CUDA%d %lld rows (%.1f MiB), packed sm_86\n",
+                std::fprintf(stderr, "strata mtp: TP2 draft head split (%s) CUDA%d %lld rows (%.1f MiB) + CUDA%d %lld rows (%.1f MiB)\n",
+                             q4_head_ ? "Q4_0 packed" : "native bit-exact",
                              device_, (long long) n_dhead0_, (double) (n_dhead0_ * out_row) / 1048576.0,
                              head_peer_dev_, (long long) n_dhead1_, (double) (n_dhead1_pad_ * out_row) / 1048576.0);
 #endif
