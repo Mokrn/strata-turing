@@ -152,28 +152,47 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * N) return;
+    // Vectorized float4 path (N = 2560, D = 10240 -> always multiple of 4): 4x fewer global load/store instructions,
+    // bit-identical per-element arithmetic (x = R * rs * w; s = fmaf(x, sigm(g), s); s /= HC).
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n4 = (T * N) >> 2;
+    if (i4 >= n4) return;
+    const int64_t i = i4 << 2;
     const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        const float rsc = rs[t * HC + c];
+        const float4 rv = *reinterpret_cast<const float4*>(R + j);
+        const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+        const float4 gv = *reinterpret_cast<const float4*>(g + j);
+        s0 = fmaf(rv.x * rsc * wv.x, sigm(gv.x), s0);
+        s1 = fmaf(rv.y * rsc * wv.y, sigm(gv.y), s1);
+        s2 = fmaf(rv.z * rsc * wv.z, sigm(gv.z), s2);
+        s3 = fmaf(rv.w * rsc * wv.w, sigm(gv.w), s3);
     }
-    s /= (float) HC;
-    mixed[i] = s;
+    s0 /= (float) HC; s1 /= (float) HC; s2 /= (float) HC; s3 /= (float) HC;
+    *reinterpret_cast<float4*>(mixed + i) = make_float4(s0, s1, s2, s3);
     if (mixed16) {
-        const uint16_t h = act16(s);
-        mixed16[i] = h;
-        if (mixed16_lo) mixed16_lo[i] = bf_lo(s, h);
+        const uint16_t h0 = act16(s0), h1 = act16(s1), h2 = act16(s2), h3 = act16(s3);
+        const uint2 hv = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        *reinterpret_cast<uint2*>(mixed16 + i) = hv;
+        if (mixed16_lo) {
+            const uint16_t l0 = bf_lo(s0, h0), l1 = bf_lo(s1, h1), l2 = bf_lo(s2, h2), l3 = bf_lo(s3, h3);
+            *reinterpret_cast<uint2*>(mixed16_lo + i) =
+                make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+        }
     }
-    if (mixed_h) mixed_h[i] = hf(s);
+    if (mixed_h) {
+        const uint16_t f0 = hf(s0), f1 = hf(s1), f2 = hf(s2), f3 = hf(s3);
+        *reinterpret_cast<uint2*>(mixed_h + i) =
+            make_uint2((uint32_t) f0 | ((uint32_t) f1 << 16), (uint32_t) f2 | ((uint32_t) f3 << 16));
+    }
 }
-// F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
-// weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
-// the same bits, and R is not read back
+// F-2: gr_write_kernel for all HC=4 streams of one token t in a single block (reads bo[t] ONCE instead of 4x,
+// saving 3*T*N*4 bytes = 503 MB of GDDR6 reads per call at T=16384!). Preserves the exact thread-to-element mapping
+// (256 threads, stride 256) and block_sum order per stream -> 100% bit-identical to the 1-stream-per-block kernel.
 constexpr int GRW_PER = (N + 255) / 256;
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
@@ -181,31 +200,38 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                                                                float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
     __shared__ float sh[32];
-    const int64_t row = blockIdx.x;                 // t * 4 + c
-    const int64_t t = row / HC;
-    const int c = (int) (row % HC);
-    float* r = R + row * N;
-    const int64_t xo = t * ldx + (int64_t) c * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
-    float v[GRW_PER];
-    float ss = 0.0f;
+    const int64_t t = blockIdx.x;
+    const float* bo_t = bo + t * N;
+    float bv[GRW_PER];
     int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
-        const float x = fmaf(bo[t * N + d], sc, r[d]);
-        r[d] = x;
-        v[k] = x;
-        ss += x * x;
-    }
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
+    for (int d = threadIdx.x; d < N; d += 256, ++k) bv[k] = bo_t[d];
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
-        const float x = v[k] * rs * w[c * N + d];
-        const uint16_t h = act16(x);
-        xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
-        if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
+    for (int c = 0; c < HC; ++c) {
+        const int64_t row = t * HC + c;
+        float* r = R + row * N;
+        const int64_t xo = t * ldx + (int64_t) c * N;
+        const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+        float v[GRW_PER];
+        float ss = 0.0f;
+        k = 0;
+#pragma unroll
+        for (int d = threadIdx.x; d < N; d += 256, ++k) {
+            const float x = fmaf(bv[k], sc, r[d]);
+            r[d] = x;
+            v[k] = x;
+            ss += x * x;
+        }
+        const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+        if (threadIdx.x == 0) rs_out[row] = rs;
+        k = 0;
+#pragma unroll
+        for (int d = threadIdx.x; d < N; d += 256, ++k) {
+            const float x = v[k] * rs * w[c * N + d];
+            const uint16_t h = act16(x);
+            xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
+            if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
+        }
     }
 }
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
@@ -2921,8 +2947,8 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h, mixed16_lo);
+    gr_mix_r_kernel<<<blocks_for((T * N) >> 2), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                                 mixed_h, mixed16_lo);
     check("gr_mix_r");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
@@ -2958,9 +2984,9 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
-                                                                                      rs, xn16, xn16_lo,
-                                                                                      ldx > 0 ? ldx : D, f16img ? 1 : 0);
+    gr_write_norm_rs_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
+                                                                             rs, xn16, xn16_lo,
+                                                                             ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_norm_rs");
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,

@@ -40,6 +40,7 @@ private:
 
     // NVLink / P2P device buffers (allocated upfront in init() across both GPUs)
     float* d_dec_buf_[2] = {nullptr, nullptr};
+    uint32_t* d_flag_[2] = {nullptr, nullptr};
     void* d_p2p_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
 
     void* d_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};

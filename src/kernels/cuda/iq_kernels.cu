@@ -4306,36 +4306,53 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     static const int env_gy_gu = [] { const char* v = std::getenv("STRATA_S27_GY_GU"); return v ? std::atoi(v) : 0; }();
     static const int env_gy_dn = [] { const char* v = std::getenv("STRATA_S27_GY_DN"); return v ? std::atoi(v) : 0; }();
     static const int env_sw = [] { const char* v = std::getenv("STRATA_S27_SW"); return v ? std::atoi(v) : 1; }();
-    static const bool is_sm86 = [] {
+    static const int s27_arch = [] {
         int dev = 0, ma = 0, mn = 0;
         const bool ok = cudaGetDevice(&dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        return ok && ma == 8 && mn == 6;
+        if (ok && ma == 8 && mn == 6) return 86;
+        if (ok && ma == 7 && mn == 5) return 75;
+        return 0;
     }();
+    const bool is_sm86 = (s27_arch == 86);
+    const bool is_sm75 = (s27_arch == 75);
+    const bool is_low_smem = is_sm86 || is_sm75;
     const int64_t cap_ent = L.n_ff > 0 ? (int64_t) (nh / L.n_ff) : cap_groups;
     const int rg = env_rg > 0 ? env_rg : (
-        is_sm86 ? ((TG == 13 && cap_groups <= 80) ? 1 : (cap_ent <= 80 ? 2 : 4))
-                : (cap_groups <= 20 ? 1 : 4));
+        is_low_smem ? ((TG == 13 && cap_groups <= 80) ? 1 : (cap_ent <= 80 ? 2 : 4))
+                    : (cap_groups <= 20 ? 1 : 4));
     const int rd = env_rd >= 0 ? env_rd : (
-        is_sm86
+        is_low_smem
             ? 4
             : ((TD == 7 && cap_groups <= 10) ? 0 : (cap_groups <= (TD == 8 ? 30 : 20) ? 2 : 4)));
-    const int gth = env_gth > 0 ? ((env_gth == 128) ? 128 : 256) : (is_sm86 ? 128 : 256);
-    const int dth = env_dth > 0 ? ((env_dth == 128) ? 128 : 256) : (is_sm86 ? 128 : 256);
-    const bool glx = env_glx >= 0 ? (env_glx != 0) : (is_sm86 ? false : true);
-    const bool dlx = env_dlx >= 0 ? (env_dlx != 0) : (is_sm86 ? false : true);
+    const int gth = env_gth > 0 ? ((env_gth == 128) ? 128 : 256) : (is_low_smem ? 128 : 256);
+    const int dth = env_dth > 0 ? ((env_dth == 128) ? 128 : 256) : (is_low_smem ? 128 : 256);
+    const bool glx = env_glx >= 0 ? (env_glx != 0) : (is_low_smem ? false : true);
+    const bool dlx = env_dlx >= 0 ? (env_dlx != 0) : (is_low_smem ? false : true);
     const bool pre = env_pre >= 0 ? (env_pre != 0) : false;
     const bool tsd = true;
     const bool sw_e = env_sw != 0;
-    const int64_t gy_gu_def = env_gy_gu > 0 ? env_gy_gu : (env_gy > 0 ? env_gy : 16);
-    const int64_t gy_dn_def = env_gy_dn > 0 ? env_gy_dn : (env_gy > 0 ? env_gy : 16);
+    const int64_t gy_def_base = is_sm75 ? 32 : 16;
+    const int64_t gy_gu_def = env_gy_gu > 0 ? env_gy_gu : (env_gy > 0 ? env_gy : gy_def_base);
+    const int64_t gy_dn_def = env_gy_dn > 0 ? env_gy_dn : (env_gy > 0 ? env_gy : gy_def_base);
     const int64_t gy_gu = gy_gu_def < cap_groups ? gy_gu_def : cap_groups;
     const int64_t gy_dn = gy_dn_def < cap_groups ? gy_dn_def : cap_groups;
 #endif
     static const int env_q51_fast = [] { const char* v = std::getenv("STRATA_S27_Q51_FAST"); return v ? std::atoi(v) : 1; }();
-    static const int env_q51_th = [] { const char* v = std::getenv("STRATA_S27_Q51_TH"); return v ? std::atoi(v) : 256; }();
+    static const int env_q51_th = [] {
+        const char* v = std::getenv("STRATA_S27_Q51_TH");
+        if (v) return std::atoi(v);
+#if !defined(__HIPCC__)
+        int dev = 0, ma = 0, mn = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            ma == 7 && mn == 5) return 64;
+#endif
+        return 256;
+    }();
     if (phase != 2) {
         auto launch_gu_cfg = [&](auto T_tag, auto LX_tag, auto PRE_tag) {
             constexpr int TTH = decltype(T_tag)::value;
@@ -6837,11 +6854,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         (void) cudaGetLastError();
         return g12 || strix;
 #else
-        int dev = 0, maj = 0;
+        int dev = 0, maj = 0, mnr = 0;
         const bool ok = cudaGetDevice(&dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) (void) cudaGetLastError();
-        return ok && maj >= 8;
+        return ok && (maj >= 8 || (maj == 7 && mnr >= 5));
 #endif
     }();
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid

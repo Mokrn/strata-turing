@@ -674,7 +674,7 @@ void TpComm::release_pipe() {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     for (int r = 0; r < 2; ++r) {
-        if (!pipe_init_[r] && !s_rx_[r] && !d_tx_[r][0] && !d_rx_[r][0] && !d_dec_buf_[r] && !d_p2p_tx_[r][0]) continue;
+        if (!pipe_init_[r] && !s_rx_[r] && !d_tx_[r][0] && !d_rx_[r][0] && !d_dec_buf_[r] && !d_flag_[r] && !d_p2p_tx_[r][0]) continue;
         cudaSetDevice(dev_[r]);
         if (s_rx_[r] != nullptr) {
             cudaStreamDestroy((cudaStream_t) s_rx_[r]);
@@ -691,6 +691,10 @@ void TpComm::release_pipe() {
         if (d_dec_buf_[r] != nullptr) {
             cudaFree(d_dec_buf_[r]);
             d_dec_buf_[r] = nullptr;
+        }
+        if (d_flag_[r] != nullptr) {
+            cudaFree(d_flag_[r]);
+            d_flag_[r] = nullptr;
         }
         for (int b = 0; b < 2; ++b) {
             if (d_p2p_tx_[r][b] != nullptr) { cudaFree(d_p2p_tx_[r][b]); d_p2p_tx_[r][b] = nullptr; }
@@ -795,11 +799,13 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                 const size_t pipe_tx_bytes = (size_t) kP2pPipeElems * sizeof(uint16_t);
                 for (int r = 0; r < 2 && alloc_ok; ++r) {
                     cudaSetDevice(dev_[r]);
-                    if (cudaMalloc((void**) &d_dec_buf_[r], dec_bytes) != cudaSuccess) {
+                    if (cudaMalloc((void**) &d_dec_buf_[r], dec_bytes) != cudaSuccess ||
+                        cudaMalloc((void**) &d_flag_[r], 64) != cudaSuccess) {
                         alloc_ok = false;
                         break;
                     }
                     cudaMemset(d_dec_buf_[r], 0, dec_bytes);
+                    cudaMemset(d_flag_[r], 0, 64);
                     for (int b = 0; b < 2; ++b) {
                         if (cudaMalloc(&d_p2p_tx_[r][b], pipe_tx_bytes) != cudaSuccess) {
                             alloc_ok = false;
@@ -816,6 +822,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                     for (int r = 0; r < 2; ++r) {
                         cudaSetDevice(dev_[r]);
                         if (d_dec_buf_[r]) { cudaFree(d_dec_buf_[r]); d_dec_buf_[r] = nullptr; }
+                        if (d_flag_[r]) { cudaFree(d_flag_[r]); d_flag_[r] = nullptr; }
                         for (int b = 0; b < 2; ++b) {
                             if (d_p2p_tx_[r][b]) { cudaFree(d_p2p_tx_[r][b]); d_p2p_tx_[r][b] = nullptr; }
                         }
@@ -863,6 +870,17 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
 void TpComm::reset(uint32_t base) {
     if (h_flag_[0] != nullptr) *(volatile uint32_t*) h_flag_[0] = base;
     if (h_flag_[1] != nullptr) *(volatile uint32_t*) h_flag_[1] = base;
+    if (d_flag_[0] != nullptr || d_flag_[1] != nullptr) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        for (int r = 0; r < 2; ++r) {
+            if (d_flag_[r] != nullptr) {
+                cudaSetDevice(dev_[r]);
+                cudaMemcpy(d_flag_[r], &base, sizeof(uint32_t), cudaMemcpyHostToDevice);
+            }
+        }
+        cudaSetDevice(prev_dev);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
@@ -875,9 +893,18 @@ void TpComm::allreduce_add(float* local_buf, int n_elems, uint32_t step, int ran
         if (std::strcmp(v, "fp16") == 0 || std::strcmp(v, "half") == 0) return 2;
         return 1;
     }();
+    static const bool vram_flag_on = [] {
+        const char* v = std::getenv("STRATA_TP_AR_VRAM_FLAG");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     const bool use_p2p = p2p_dec_ && (size_t) n_elems <= kP2pDecSlotFloats;
-    float* my_base = use_p2p ? d_dec_buf_[rank] : m_buf_[rank][rank];
-    const float* peer_base = use_p2p ? d_dec_buf_[1 - rank] : m_buf_[rank][1 - rank];
+    const bool push_p2p = use_p2p && vram_flag_on && d_flag_[0] != nullptr && d_flag_[1] != nullptr;
+    // Push-style NVLink P2P: write directly to peer's VRAM (posted NVLink writes), release-write peer's VRAM flag,
+    // poll OWN local VRAM flag (zero PCIe/NVLink polling traffic), then read peer's data from OWN local VRAM!
+    float* my_base = push_p2p ? d_dec_buf_[1 - rank] : (use_p2p ? d_dec_buf_[rank] : m_buf_[rank][rank]);
+    const float* peer_base = push_p2p ? d_dec_buf_[rank] : (use_p2p ? d_dec_buf_[1 - rank] : m_buf_[rank][1 - rank]);
+    volatile uint32_t* sig_flag = push_p2p ? d_flag_[1 - rank] : m_flag_[rank][rank];
+    volatile uint32_t* wait_flag = push_p2p ? d_flag_[rank] : m_flag_[rank][1 - rank];
     const size_t s_floats = use_p2p ? kP2pDecSlotFloats : (p2p_ ? kP2pDecSlotFloats : slot_floats_);
 
     if (dec_mode >= 1 && (n_elems & 7) == 0 && (size_t) n_elems * 2u <= s_floats * sizeof(float)) {
@@ -885,36 +912,36 @@ void TpComm::allreduce_add(float* local_buf, int n_elems, uint32_t step, int ran
         if (dec_mode == 2) {
             if (n8 <= 1024) {
                 tp_allreduce_fp16_reg_kernel<1><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 2048) {
                 tp_allreduce_fp16_reg_kernel<2><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 3072) {
                 tp_allreduce_fp16_reg_kernel<3><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 5120) {
                 tp_allreduce_fp16_reg_kernel<5><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else {
                 tp_allreduce_fp16_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             }
         } else {
             if (n8 <= 1024) {
                 tp_allreduce_bf16_reg_kernel<1><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 2048) {
                 tp_allreduce_bf16_reg_kernel<2><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 3072) {
                 tp_allreduce_bf16_reg_kernel<3><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else if (n8 <= 5120) {
                 tp_allreduce_bf16_reg_kernel<5><<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             } else {
                 tp_allreduce_bf16_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
-                    local_buf, my_base, peer_base, m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+                    local_buf, my_base, peer_base, sig_flag, wait_flag, n_elems, s_floats, step);
             }
         }
         return;
@@ -922,7 +949,7 @@ void TpComm::allreduce_add(float* local_buf, int n_elems, uint32_t step, int ran
     const int threads = n_elems > 32768 ? 1024 : 512;
     tp_allreduce_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(
         local_buf, my_base, peer_base,
-        m_flag_[rank][rank], m_flag_[rank][1 - rank], n_elems, s_floats, step);
+        sig_flag, wait_flag, n_elems, s_floats, step);
 }
 
 void TpComm::allreduce_add_large(float* local_buf, int64_t n_elems, uint32_t& step, int rank, void* stream) {
@@ -941,25 +968,34 @@ void TpComm::allreduce_add_large(float* local_buf, int64_t n_elems, uint32_t& st
     if (eff_mode == 2 && (n_elems & 31) != 0) eff_mode = 1;
 
     if (p2p_ && (eff_mode == 1 || eff_mode == 3) && d_p2p_tx_[0][0] != nullptr && d_p2p_tx_[1][0] != nullptr) {
+        static const bool vram_flag_on = [] {
+            const char* v = std::getenv("STRATA_TP_AR_VRAM_FLAG");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool push_p2p = vram_flag_on && d_flag_[0] != nullptr && d_flag_[1] != nullptr;
+        volatile uint32_t* sig_flag = push_p2p ? d_flag_[1 - rank] : m_flag_[rank][rank];
+        volatile uint32_t* wait_flag = push_p2p ? d_flag_[rank] : m_flag_[rank][1 - rank];
         const int64_t cap = kP2pPipeElems;
         for (int64_t off = 0; off < n_elems; off += cap) {
             const int64_t chunk = (n_elems - off) < cap ? (n_elems - off) : cap;
             const uint32_t cur_step = ++step;
             const int b = (int) (cur_step & 1u);
+            void* tx_dst = push_p2p ? d_p2p_tx_[1 - rank][b] : d_p2p_tx_[rank][b];
+            const void* rx_src = push_p2p ? d_p2p_tx_[rank][b] : d_p2p_tx_[1 - rank][b];
             const int64_t n8 = (chunk + 7) >> 3;
             const int blocks = (int) ((n8 + 255) / 256 < 512 ? (n8 + 255) / 256 : 512);
             if (eff_mode == 3) {
                 tp_pack_fp16_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
-                    local_buf + off, reinterpret_cast<__half*>(d_p2p_tx_[rank][b]), chunk);
-                tp_barrier_kernel<<<1, 1, 0, cs>>>(m_flag_[rank][rank], m_flag_[rank][1 - rank], cur_step);
+                    local_buf + off, reinterpret_cast<__half*>(tx_dst), chunk);
+                tp_barrier_kernel<<<1, 1, 0, cs>>>(sig_flag, wait_flag, cur_step);
                 tp_unpack_add_fp16_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
-                    local_buf + off, reinterpret_cast<const __half*>(d_p2p_tx_[1 - rank][b]), chunk);
+                    local_buf + off, reinterpret_cast<const __half*>(rx_src), chunk);
             } else {
                 tp_pack_bf16_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
-                    local_buf + off, reinterpret_cast<__nv_bfloat16*>(d_p2p_tx_[rank][b]), chunk);
-                tp_barrier_kernel<<<1, 1, 0, cs>>>(m_flag_[rank][rank], m_flag_[rank][1 - rank], cur_step);
+                    local_buf + off, reinterpret_cast<__nv_bfloat16*>(tx_dst), chunk);
+                tp_barrier_kernel<<<1, 1, 0, cs>>>(sig_flag, wait_flag, cur_step);
                 tp_unpack_add_bf16_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
-                    local_buf + off, reinterpret_cast<const __nv_bfloat16*>(d_p2p_tx_[1 - rank][b]), chunk);
+                    local_buf + off, reinterpret_cast<const __nv_bfloat16*>(rx_src), chunk);
             }
         }
         return;
