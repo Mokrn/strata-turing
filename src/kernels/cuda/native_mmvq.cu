@@ -3931,8 +3931,17 @@ constexpr IlRows58 kIlRows58_86[] = {   // RTX 3080 (sm_86), measured by mmvq_il
     {14, {{0, 0, 2, 2, 2}, {0, 4, 2, 2, 2}, {0, 4, 2, 2, 2}, {0, 0, 4, 4, 4}}},   // Q6_K
     {11, {{0, 4, 4, 2, 2}, {0, 4, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 4, 4, 4, 4}}},   // Q3_K
 };
+// Turing (sm_75): measured on an RTX 2080 Ti 22 GB (T=5..8, all 5 n_out classes: 1.14x-2.31x faster, bitwise equal)
+constexpr IlRows58 kIlRows58_75[] = {
+    {23, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {75, kIlRows58_75, sizeof(kIlRows58_75) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
