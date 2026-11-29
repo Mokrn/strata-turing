@@ -3791,6 +3791,7 @@ struct TreeRoundPick {
     std::array<int32_t, strata::kernels::kVerifyMaxT> b_drafts{};
     std::array<float, strata::kernels::kVerifyMaxT> b_probs{};
     int n_bp = 0;
+    bool multi_sib = false;
     bool probed = false;
     double probe_ms = 0.0;
 };
@@ -3967,7 +3968,8 @@ static bool pick_tree_window(strata::spec::DraftPolicy& policy, strata::core::Mt
 
 static void resolve_tree_verdict(int T, int tree_fork, int tree_parent, const int32_t* window,
                                  const int32_t* outv, int32_t* win_rows, int32_t* win_outv,
-                                 int& out_a_A, int& out_b_hit, int& out_commit_a, bool& out_b_won) {
+                                 int& out_a_A, int& out_b_hit, int& out_commit_a, bool& out_b_won,
+                                 bool multi_sib = false) {
     const int n_a = tree_fork - 1;
     const int n_b = T - tree_fork;
     int a_A = 0;
@@ -3975,28 +3977,50 @@ static void resolve_tree_verdict(int T, int tree_fork, int tree_parent, const in
     out_a_A = a_A;
     out_b_hit = 0;
     out_b_won = false;
-    if (a_A == tree_parent && tree_parent < n_a && window[tree_fork] == outv[tree_parent]) {
-        out_b_won = true;
-        int b_hit = 1;
-        while (b_hit < n_b && window[tree_fork + b_hit] == outv[tree_fork + b_hit - 1]) ++b_hit;
-        out_b_hit = b_hit;
-        for (int s = 0; s <= tree_parent; ++s) {
-            win_rows[s] = s;
-            win_outv[s] = outv[s];
+    if (a_A == tree_parent && tree_parent < n_a) {
+        if (multi_sib) {
+            int hit_r = -1;
+            for (int b = 0; b < n_b; ++b) {
+                if (window[tree_fork + b] == outv[tree_parent]) {
+                    hit_r = tree_fork + b;
+                    break;
+                }
+            }
+            if (hit_r >= 0) {
+                out_b_won = true;
+                out_b_hit = 1;
+                for (int s = 0; s <= tree_parent; ++s) {
+                    win_rows[s] = s;
+                    win_outv[s] = outv[s];
+                }
+                win_rows[tree_parent + 1] = hit_r;
+                win_outv[tree_parent + 1] = outv[hit_r];
+                out_commit_a = tree_parent + 1;
+                return;
+            }
+        } else if (window[tree_fork] == outv[tree_parent]) {
+            out_b_won = true;
+            int b_hit = 1;
+            while (b_hit < n_b && window[tree_fork + b_hit] == outv[tree_fork + b_hit - 1]) ++b_hit;
+            out_b_hit = b_hit;
+            for (int s = 0; s <= tree_parent; ++s) {
+                win_rows[s] = s;
+                win_outv[s] = outv[s];
+            }
+            for (int b = 0; b < b_hit; ++b) {
+                const int r = tree_fork + b;
+                win_rows[tree_parent + 1 + b] = r;
+                win_outv[tree_parent + 1 + b] = outv[r];
+            }
+            out_commit_a = tree_parent + b_hit;
+            return;
         }
-        for (int b = 0; b < b_hit; ++b) {
-            const int r = tree_fork + b;
-            win_rows[tree_parent + 1 + b] = r;
-            win_outv[tree_parent + 1 + b] = outv[r];
-        }
-        out_commit_a = tree_parent + b_hit;
-    } else {
-        for (int s = 0; s <= a_A; ++s) {
-            win_rows[s] = s;
-            win_outv[s] = outv[s];
-        }
-        out_commit_a = a_A;
     }
+    for (int s = 0; s <= a_A; ++s) {
+        win_rows[s] = s;
+        win_outv[s] = outv[s];
+    }
+    out_commit_a = a_A;
 }
 
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4024,6 +4048,16 @@ static void pick_df2_tree_window(const strata::spec::DraftPolicy& policy, strata
         const char* v = std::getenv("STRATA_DF2_TREE_MAX_PAR");
         return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 0, 4) : 2;
     }();
+    static const int max_sib = [] {
+        const char* v = std::getenv("STRATA_DF2_MULTI_TREE");
+        if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 1, 3);
+        const char* s = std::getenv("STRATA_DF2_TREE_SAMPLED");
+        return (s != nullptr && s[0] != '\0' && s[0] != '0') ? 3 : 1;
+    }();
+    static const double tree_margin = [] {
+        const char* v = std::getenv("STRATA_DF2_TREE_MARGIN");
+        return (v != nullptr && v[0] != '\0') ? std::max(1.0, std::atof(v)) : 1.015;
+    }();
     static const bool cont_on = [] {
         const char* v = std::getenv("STRATA_DF2_TREE_CONT");
         return v != nullptr && v[0] != '0';   // opt-in Branch-B multi-token continuation via draft_block_only
@@ -4041,60 +4075,95 @@ static void pick_df2_tree_window(const strata::spec::DraftPolicy& policy, strata
         ea[i + 1] = ea[i] + surv[i + 1];
     }
     const double c_lin = std::max(1.0, policy.cost_ms(T_lin));
-    double best_score = (ea[n_a_lin] / c_lin) * 1.015;   // require >= +1.5% EV/ms edge over linear T_lin
+    double best_score = (ea[n_a_lin] / c_lin) * tree_margin;
 
-    // 1. Interior forks (par < n_a_lin): Same-T Tail-Swap (ZERO extra verify cost!) and T+1 Additive Fork
+    auto collect_sibs = [&](int par, int32_t sib_tok[3], float sib_prob[3]) -> int {
+        const int32_t cand_t[3] = {df2.last_top2(par), df2.last_top3(par), df2.last_top4(par)};
+        const float cand_p[3] = {df2.last_top2_prob(par), df2.last_top3_prob(par), df2.last_top4_prob(par)};
+        int n_s = 0;
+        for (int k = 0; k < 3 && n_s < max_sib; ++k) {
+            if (cand_t[k] < 0 || cand_t[k] == drafts[par]) continue;
+            if (k == 0 && cand_p[k] < min_p2) break;
+            if (k > 0 && cand_p[k] < 0.06f) break;
+            bool dup = false;
+            for (int j = 0; j < n_s; ++j) if (sib_tok[j] == cand_t[k]) dup = true;
+            if (dup) continue;
+            sib_tok[n_s] = cand_t[k];
+            sib_prob[n_s] = cand_p[k];
+            ++n_s;
+        }
+        return n_s;
+    };
+    auto set_pick = [&](double sc, int tw, int na, int par, int nb, const int32_t sib_tok[3], const float sib_prob[3]) {
+        if (sc <= best_score) return;
+        best_score = sc;
+        out = {};
+        out.T = tw;
+        out.n_a = na;
+        out.fork = 1 + na;
+        out.parent = par;
+        out.n_b = nb;
+        out.multi_sib = (nb >= 2);
+        out.b0 = sib_tok[0];
+        out.b0_prob = sib_prob[0];
+        for (int j = 1; j < nb; ++j) {
+            out.b_drafts[(size_t) j - 1] = sib_tok[j];
+            out.b_probs[(size_t) j - 1] = sib_prob[j];
+        }
+    };
+
+    // 1. Interior forks (par < n_a_lin): Same-T Tail-Swap (ZERO extra verify cost!) and T+k Additive Star-Fork
     const int par_lim = std::min(max_par, n_a_lin - 1);
     for (int par = 0; par <= par_lim; ++par) {
-        const int32_t b0 = df2.last_top2(par);
-        const float p2 = df2.last_top2_prob(par);
-        if (b0 < 0 || b0 == drafts[par] || p2 < min_p2) continue;
-        const double delta_e = surv[par] * b_scale * (double) p2;
-        if (T_lin >= 3 && n_a_lin - 1 >= par + 1) {
-            const double sc_same = (ea[n_a_lin - 1] + delta_e) / c_lin;
-            if (sc_same > best_score) {
-                best_score = sc_same;
-                out.T = T_lin; out.n_a = n_a_lin - 1; out.fork = 1 + out.n_a;
-                out.parent = par; out.n_b = 1; out.b0 = b0; out.b0_prob = p2;
+        int32_t sib_tok[3] = {-1, -1, -1};
+        float sib_prob[3] = {0.0f, 0.0f, 0.0f};
+        const int n_s = collect_sibs(par, sib_tok, sib_prob);
+        if (n_s == 0) continue;
+        double p_sum = 0.0;
+        for (int nb = 1; nb <= n_s; ++nb) {
+            p_sum += (double) sib_prob[nb - 1];
+            const double delta_e = surv[par] * b_scale * p_sum;
+            // Same-T Tail-Swap: replace `nb` tail tokens of Branch A with `nb` siblings at `par` (0 ms extra!)
+            if (n_a_lin - nb >= par + 1) {
+                const double sc_same = (ea[n_a_lin - nb] + delta_e) / c_lin;
+                set_pick(sc_same, T_lin, n_a_lin - nb, par, nb, sib_tok, sib_prob);
             }
-        }
-        if (T_lin + 1 <= cap_t) {
-            const double c_plus = std::max(c_lin + 0.5, policy.cost_ms(T_lin + 1));
-            const double sc_plus = (ea[n_a_lin] + delta_e) / c_plus;
-            if (sc_plus > best_score) {
-                best_score = sc_plus;
-                out.T = T_lin + 1; out.n_a = n_a_lin; out.fork = 1 + out.n_a;
-                out.parent = par; out.n_b = 1; out.b0 = b0; out.b0_prob = p2;
+            // Additive Star-Fork: keep Branch A, add `nb` siblings at `par`
+            if (T_lin + nb <= cap_t) {
+                const double c_plus = std::max(c_lin + 0.5 * nb, policy.cost_ms(T_lin + nb));
+                const double sc_plus = (ea[n_a_lin] + delta_e) / c_plus;
+                set_pick(sc_plus, T_lin + nb, n_a_lin, par, nb, sib_tok, sib_prob);
             }
         }
     }
 
-    // 2. Frontier-Extension Fork (par == n_a_lin, INCLUDING T_lin == 1 where dprob[0] < draft_conf!):
+    // 2. Frontier-Extension Star-Fork (par == n_a_lin, INCLUDING T_lin == 1 where dprob[0] < draft_conf!):
     // Extends Branch A across the uncertain frontier token `drafts[par]` (+ up to 2 high-conf followers)
-    // and places `top2[par]` as Branch B at `parent = par`.
-    if (n_a_lin <= max_par && n_a_lin < kD && T_lin + 2 <= cap_t) {
+    // and attaches `nb = 1..3` siblings (`top2/top3/top4`) at `parent = par`.
+    if (n_a_lin <= max_par && n_a_lin < kD && T_lin + 2 <= cap_t && dprob[n_a_lin] >= 0.16f) {
         const int par = n_a_lin;
-        const int32_t b0 = df2.last_top2(par);
-        const float p2 = df2.last_top2_prob(par);
-        if (b0 >= 0 && b0 != drafts[par] && p2 >= min_p2 && dprob[par] >= 0.18f) {
-            const double delta_e = surv[par] * b_scale * (double) p2;
-            const int max_na_ext = std::min({kD, cap_t - 2, par + 3});
-            for (int na = par + 1; na <= max_na_ext; ++na) {
-                if (na > par + 1 && dprob[na - 1] < 0.50f) break;
-                const int tw = 1 + na + 1;
-                const double cw = std::max(c_lin + 0.5, policy.cost_ms(tw));
-                const double sc = (ea[na] + delta_e) / cw;
-                if (sc > best_score) {
-                    best_score = sc;
-                    out.T = tw; out.n_a = na; out.fork = 1 + na;
-                    out.parent = par; out.n_b = 1; out.b0 = b0; out.b0_prob = p2;
+        int32_t sib_tok[3] = {-1, -1, -1};
+        float sib_prob[3] = {0.0f, 0.0f, 0.0f};
+        const int n_s = collect_sibs(par, sib_tok, sib_prob);
+        if (n_s > 0) {
+            double p_sum = 0.0;
+            for (int nb = 1; nb <= n_s; ++nb) {
+                p_sum += (double) sib_prob[nb - 1];
+                const double delta_e = surv[par] * b_scale * p_sum;
+                const int max_na_ext = std::min({kD, cap_t - 1 - nb, par + 3});
+                for (int na = par + 1; na <= max_na_ext; ++na) {
+                    if (na > par + 1 && dprob[na - 1] < 0.50f) break;
+                    const int tw = 1 + na + nb;
+                    const double cw = std::max(c_lin + 0.5 * (tw - T_lin), policy.cost_ms(tw));
+                    const double sc = (ea[na] + delta_e) / cw;
+                    set_pick(sc, tw, na, par, nb, sib_tok, sib_prob);
                 }
             }
         }
     }
 
     // 3. Optional Branch-B continuation via stateless draft_block_only (~0.85 ms) when Branch B prob is high
-    if (cont_on && out.fork > 0 && out.parent == 0 && out.b0_prob >= 0.24f && out.T + 1 <= cap_t) {
+    if (cont_on && out.fork > 0 && !out.multi_sib && out.parent == 0 && out.b0_prob >= 0.24f && out.T + 1 <= cap_t) {
         int32_t bd[kD]; float bp[kD]; std::string berr;
         if (df2.draft_block_only(pos0 + 1, out.b0, bd, bp, berr)) {
             int add = 0;
@@ -21301,6 +21370,7 @@ int main(int argc, char** argv) {
             int mtp_last_n = 0;
             bool mtp_have_drafts = false;
             int64_t tree_windows = 0, tree_b_tried = 0, tree_b_won = 0, tree_b_extra = 0;
+            int64_t df2_miss_n = 0, df2_hit2 = 0, df2_hit3 = 0, df2_hit4 = 0, df2_front_n = 0, df2_front_h1 = 0, df2_front_h2 = 0, df2_front_h3 = 0, df2_front_h4 = 0;
             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
             static std::FILE* const df2_trace = [] { const char* tf = std::getenv("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
@@ -22507,8 +22577,14 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // Gate Frontier-Fork Tree to Greedy decode ONLY (temp>0 stochastic misses scatter beyond top-2)
-                if (tpick.fork == 0 && use_df2 && req_df2 && draft_on && req_sp.greedy && (hist_n == 0 || tree_pen_on) && req_bias.empty() && !from_sfx && !first_window &&
+                // Rewrite 5: opt-in STRATA_DF2_TREE_SAMPLED=1 unlocks Frontier-Fork Tree for temp>0 + presence_penalty!
+                static const bool df2_tree_sampled = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE_SAMPLED");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if (tpick.fork == 0 && use_df2 && req_df2 && draft_on &&
+                    (req_sp.greedy || df2_tree_sampled) && (hist_n == 0 || tree_pen_on || df2_tree_sampled) &&
+                    req_bias.empty() && !from_sfx && !first_window &&
                     !merged && !gated_proposal && chain_n == 0 && !win_forced && fol == nullptr && !hold_on &&
                     n_stages == 1 && T >= 1 && room_serve >= 3 && ver.tree_kv_supported(ss, g)) {
                     const int df2_cap = std::min<int>({(int) std::min<int64_t>(S, o.max_context - p),
@@ -22697,7 +22773,8 @@ int main(int argc, char** argv) {
                     // was staged, and the drafted rows read unwritten slots.)
                     if (tpick.fork > 0) {
                         strata::kernels::penalty_rows_tree(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0),
-                                                           window.data(), T, tpick.fork, tpick.parent, hist_n, hist_stage.data());
+                                                           window.data(), T, tpick.fork, tpick.parent, hist_n, hist_stage.data(),
+                                                           tpick.multi_sib);
                     } else {
                         strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                       hist_n, hist_stage.data());
@@ -22747,7 +22824,7 @@ int main(int argc, char** argv) {
                 drive.d.reset_window_usage(g.n_layers, ss.k);
                 const bool run_ok = tpick.fork > 0
                     ? ver.run_tree(T, tpick.fork, tpick.parent, window.data(), p, decode_pool_fn, win_pool_user,
-                                   outv.data(), err)
+                                   outv.data(), err, tpick.multi_sib)
                     : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 if (!run_ok || drive.d.failed) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -22804,7 +22881,8 @@ int main(int argc, char** argv) {
                 bool b_won = false;
                 if (tpick.fork > 0) {
                     resolve_tree_verdict(T, tpick.fork, tpick.parent, window.data(), outv.data(),
-                                         win_rows.data(), win_outv.data(), a_A, tree_b_hit, a, b_won);
+                                         win_rows.data(), win_outv.data(), a_A, tree_b_hit, a, b_won,
+                                         tpick.multi_sib);
                     ++tree_windows;
                     if (a_A == tpick.parent) ++tree_b_tried;
                     if (b_won) { ++tree_b_won; tree_b_extra += tree_b_hit; }
@@ -22843,6 +22921,27 @@ int main(int argc, char** argv) {
                     ++t2_rej[a_A];
                     if (mtp.top2(a_A) == outv[(size_t) a_A]) ++t2_hit[a_A];
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                static const bool df2_topk_stats = [] {
+                    const char* v = std::getenv("STRATA_DF2_TOPK_STATS");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if (df2_topk_stats && use_df2 && req_df2 && !from_sfx && !first_window && !merged && a_A < 7) {
+                    const int32_t target_tok = outv[(size_t) a_A];
+                    if (a_A < T_mtp - 1) {
+                        ++df2_miss_n;
+                        if (df2.last_top2(a_A) == target_tok) ++df2_hit2;
+                        else if (df2.last_top3(a_A) == target_tok) ++df2_hit3;
+                        else if (df2.last_top4(a_A) == target_tok) ++df2_hit4;
+                    } else if (a_A == T_mtp - 1) {
+                        ++df2_front_n;
+                        if (drafts[(size_t) a_A] == target_tok) ++df2_front_h1;
+                        else if (df2.last_top2(a_A) == target_tok) ++df2_front_h2;
+                        else if (df2.last_top3(a_A) == target_tok) ++df2_front_h3;
+                        else if (df2.last_top4(a_A) == target_tok) ++df2_front_h4;
+                    }
+                }
+#endif
                 const Clock::time_point tw1 = Clock::now();
                 drive.d.commit_window_usage(win_rows.data(), a + 1);
                 bool adapt_ok = true;
@@ -23229,6 +23328,18 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata tree: %lld windows, b_tried %lld, b_won %lld, b_tok %lld (branch_ms %.2f)\n",
                                      (long long) tree_windows, (long long) tree_b_tried, (long long) tree_b_won,
                                      (long long) tree_b_extra, policy.branch_draft_ms());
+                    if (df2_miss_n > 0 || df2_front_n > 0)
+                        std::fprintf(stderr, "strata df2-topk: interior_miss=%lld (top2=%lld [%.1f%%], top3=%lld [%.1f%%], top4=%lld [%.1f%%], sum=%.1f%%) | "
+                                             "frontier=%lld (top1=%lld [%.1f%%], top2=%lld [%.1f%%], top3=%lld [%.1f%%], top4=%lld [%.1f%%], sum=%.1f%%)\n",
+                                     (long long) df2_miss_n, (long long) df2_hit2, df2_miss_n ? 100.0 * df2_hit2 / df2_miss_n : 0.0,
+                                     (long long) df2_hit3, df2_miss_n ? 100.0 * df2_hit3 / df2_miss_n : 0.0,
+                                     (long long) df2_hit4, df2_miss_n ? 100.0 * df2_hit4 / df2_miss_n : 0.0,
+                                     df2_miss_n ? 100.0 * (df2_hit2 + df2_hit3 + df2_hit4) / df2_miss_n : 0.0,
+                                     (long long) df2_front_n, (long long) df2_front_h1, df2_front_n ? 100.0 * df2_front_h1 / df2_front_n : 0.0,
+                                     (long long) df2_front_h2, df2_front_n ? 100.0 * df2_front_h2 / df2_front_n : 0.0,
+                                     (long long) df2_front_h3, df2_front_n ? 100.0 * df2_front_h3 / df2_front_n : 0.0,
+                                     (long long) df2_front_h4, df2_front_n ? 100.0 * df2_front_h4 / df2_front_n : 0.0,
+                                     df2_front_n ? 100.0 * (df2_front_h1 + df2_front_h2 + df2_front_h3 + df2_front_h4) / df2_front_n : 0.0);
                 } else {   // Keep the pipeline's existing timing format.
                     std::fprintf(stderr, "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                          "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "

@@ -40,24 +40,30 @@ void check(const char* what) {
 }
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
-__device__ __forceinline__ int gdn_tree_back(int t, int back, int fork, int parent) {
+__device__ __forceinline__ int gdn_tree_back(int t, int back, int fork, int parent, int multi_sib = 0) {
     if (fork <= 0) return t - back;
     int cur = t;
-    for (int s = 0; s < back; ++s) cur = (cur == fork) ? parent : (cur - 1);
+    for (int s = 0; s < back; ++s) {
+        if (multi_sib && cur >= fork) cur = parent;
+        else cur = (cur == fork) ? parent : (cur - 1);
+    }
     return cur;
 }
 
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit,
-                                                              int tree_fork = 0, int tree_parent = 0) {
+                                                              int tree_fork = 0, int tree_parent = 0,
+                                                              const int32_t* __restrict__ tree_cfg = nullptr) {
     __shared__ float part[S / 32];
     const int t = t_begin + by;
     const int c = bx * S + threadIdx.x;
+    int tf = tree_fork, tp = tree_parent, ms = 0;
+    if (tree_cfg != nullptr) { tf = tree_cfg[0]; tp = tree_cfg[1]; ms = tree_cfg[2]; }
     float win[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-        const int p = tree_fork > 0 ? gdn_tree_back(t, 3 - j, tree_fork, tree_parent) : (t - (3 - j));
+        const int p = tf > 0 ? gdn_tree_back(t, 3 - j, tf, tp, ms) : (t - (3 - j));
         win[j] = p < 0 ? hist[c * 3 + (3 + p)] : qkv[(size_t) p * C + c];
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
@@ -82,8 +88,9 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit,
-                                                              int tree_fork, int tree_parent) {
-    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit, tree_fork, tree_parent);
+                                                              int tree_fork, int tree_parent,
+                                                              const int32_t* __restrict__ tree_cfg) {
+    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit, tree_fork, tree_parent, tree_cfg);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -344,7 +351,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
                                                                      GdnQ81* __restrict__ xq, GdnGroups grp = {},
                                                                      int tree_fork = 0, int tree_parent = 0,
-                                                                     const int32_t* __restrict__ rows_dev = nullptr) {
+                                                                     const int32_t* __restrict__ rows_dev = nullptr,
+                                                                     const int32_t* __restrict__ tree_cfg = nullptr) {
     if (grp.n > 0) {
         const int gi = blockIdx.y, f = grp.first[gi];
         state = grp.state[gi];
@@ -376,6 +384,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
     float s[RPG];
     float s_snap[TREE ? RPG : 1];
+    int tf = tree_fork, tp = tree_parent, ms = 0;
+    if constexpr (TREE) {
+        if (tree_cfg != nullptr) { tf = tree_cfg[0]; tp = tree_cfg[1]; ms = tree_cfg[2]; }
+    }
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
@@ -394,7 +406,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
         }
         if constexpr (TREE) {
-            if (t == tree_fork) {
+            if (tf > 0 && (ms ? (t >= tf) : (t == tf))) {
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) s[r] = s_snap[r];
             }
@@ -411,7 +423,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
             if constexpr (TREE) {
-                if (t == tree_parent) {
+                if (tf > 0 && t == tp) {
 #pragma unroll
                     for (int r = 0; r < RPG; ++r) s_snap[r] = s[r];
                 }
@@ -425,7 +437,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
         if constexpr (TREE) {
-            if (t == tree_parent) {
+            if (tf > 0 && t == tp) {
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) s_snap[r] = s[r];
             }
@@ -475,7 +487,8 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
                                                                       float* __restrict__ y, int h_k, int h_v, int T,
                                                                       const int32_t* __restrict__ n_keep,
                                                                       int t_out_begin,
-                                                                      int tree_fork = 0, int tree_parent = 0) {
+                                                                      int tree_fork = 0, int tree_parent = 0,
+                                                                      const int32_t* __restrict__ tree_cfg = nullptr) {
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][GS_COLS];
     const int head = blockIdx.x;
@@ -490,6 +503,10 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
     const int n = n_keep ? *n_keep : T;
     float s[RPG];
     float s_snap[TREE ? RPG : 1];
+    int tf = tree_fork, tp = tree_parent, ms = 0;
+    if constexpr (TREE) {
+        if (tree_cfg != nullptr) { tf = tree_cfg[0]; tp = tree_cfg[1]; ms = tree_cfg[2]; }
+    }
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
@@ -500,7 +517,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
         if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
         __syncthreads();
         if constexpr (TREE) {
-            if (t == tree_fork) {
+            if (tf > 0 && (ms ? (t >= tf) : (t == tf))) {
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) s[r] = s_snap[r];
             }
@@ -520,7 +537,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
             o = fmaf(s[r], sq[rg * RPG + r], o);
         }
         if constexpr (TREE) {
-            if (t == tree_parent) {
+            if (tf > 0 && t == tp) {
 #pragma unroll
                 for (int r = 0; r < RPG; ++r) s_snap[r] = s[r];
             }
@@ -814,7 +831,7 @@ __global__ void mtp_branch_prep_kernel(float* __restrict__ dst_R, const float* _
 __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, const float* __restrict__ tail,
                                          const float* __restrict__ dead, const float* __restrict__ pooled,
                                          const int32_t* __restrict__ block_pos, int64_t max_blocks,
-                                         int idx_dim, int idx_block, float* __restrict__ snap) {
+                                         int idx_dim, int idx_block, float* __restrict__ snap, bool pooled_f16) {
     const int tid = threadIdx.x;
     const int tail_n = (idx_block - 1) * idx_dim;
     for (int i = tid; i < tail_n; i += blockDim.x) snap[i] = tail[i];
@@ -825,8 +842,11 @@ __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, cons
     float* const snap_pool = snap_dead + idx_dim;
     for (int bi = 0; bi < 5; ++bi) {
         const int64_t b = b0 + bi < max_blocks ? (b0 + bi) : (max_blocks - 1);
-        for (int i = tid; i < idx_dim; i += blockDim.x)
-            snap_pool[bi * idx_dim + i] = b >= 0 ? pooled[b * idx_dim + i] : 0.0f;
+        for (int i = tid; i < idx_dim; i += blockDim.x) {
+            if (b < 0) snap_pool[bi * idx_dim + i] = 0.0f;
+            else if (pooled_f16) snap_pool[bi * idx_dim + i] = __half2float(reinterpret_cast<const __half*>(pooled)[b * idx_dim + i]);
+            else snap_pool[bi * idx_dim + i] = pooled[b * idx_dim + i];
+        }
     }
     if (tid == 0) snap_pool[5 * idx_dim] = __int_as_float(block_pos[0]);
 }
@@ -834,7 +854,8 @@ __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, cons
 __global__ void qsa_tree_idx_restore_kernel(const int32_t* __restrict__ step0, float* __restrict__ tail,
                                             float* __restrict__ dead, float* __restrict__ pooled,
                                             int32_t* __restrict__ block_pos, int64_t max_blocks,
-                                            int idx_dim, int idx_block, const float* __restrict__ snap) {
+                                            int idx_dim, int idx_block, const float* __restrict__ snap,
+                                            bool pooled_f16) {
     const int tid = threadIdx.x;
     const int tail_n = (idx_block - 1) * idx_dim;
     for (int i = tid; i < tail_n; i += blockDim.x) tail[i] = snap[i];
@@ -846,8 +867,10 @@ __global__ void qsa_tree_idx_restore_kernel(const int32_t* __restrict__ step0, f
     for (int bi = 0; bi < 5; ++bi) {
         const int64_t b = b0 + bi;
         if (b >= 0 && b < max_blocks) {
-            for (int i = tid; i < idx_dim; i += blockDim.x)
-                pooled[b * idx_dim + i] = snap_pool[bi * idx_dim + i];
+            for (int i = tid; i < idx_dim; i += blockDim.x) {
+                if (pooled_f16) reinterpret_cast<__half*>(pooled)[b * idx_dim + i] = __float2half_rn(snap_pool[bi * idx_dim + i]);
+                else pooled[b * idx_dim + i] = snap_pool[bi * idx_dim + i];
+            }
         }
     }
     if (tid == 0) block_pos[0] = __float_as_int(snap_pool[5 * idx_dim]);
@@ -862,6 +885,34 @@ __global__ void qsa_tree_remap_sel_kernel(int32_t* __restrict__ sel_b, int n_ent
     for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n_entries; i += (int) gridDim.x * blockDim.x) {
         const int32_t c = sel_b[i];
         if (c > lo && c <= hi) sel_b[i] = c + shift;
+    }
+}
+
+__global__ void qsa_tree_remap_sel_dyn_kernel(int32_t* __restrict__ sel, int cap, int T,
+                                              const int32_t* __restrict__ step0,
+                                              const int32_t* __restrict__ tree_cfg) {
+    const int row = (int) blockIdx.y;
+    const int fork = tree_cfg[0];
+    if (fork <= 0 || row < fork || row >= T) return;
+    const int parent = tree_cfg[1];
+    const int multi_sib = tree_cfg[2];
+    const int32_t pos0 = step0[0];
+    int32_t* const srow = sel + (size_t) row * (size_t) cap;
+    if (multi_sib) {
+        const int32_t target = pos0 + parent + 1;
+        const int32_t phys = pos0 + row;
+        for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < cap; i += (int) gridDim.x * blockDim.x) {
+            if (srow[i] == target) srow[i] = phys;
+        }
+    } else {
+        const int n_b = T - fork;
+        const int32_t lo = pos0 + parent;
+        const int32_t hi = pos0 + parent + n_b;
+        const int32_t shift = fork - parent - 1;
+        for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < cap; i += (int) gridDim.x * blockDim.x) {
+            const int32_t c = srow[i];
+            if (c > lo && c <= hi) srow[i] = c + shift;
+        }
     }
 }
 
@@ -973,17 +1024,17 @@ void mtp_branch_prep(float* dst_R, const float* src_R, int64_t hcn, int32_t* dst
 
 void qsa_tree_idx_snap(const int32_t* step0, const float* tail, const float* dead, const float* pooled,
                        const int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                       float* snap, void* stream) {
+                       float* snap, void* stream, bool pooled_f16) {
     qsa_tree_idx_snap_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap);
+        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap, pooled_f16);
     check("qsa_tree_idx_snap");
 }
 
 void qsa_tree_idx_restore(const int32_t* step0, float* tail, float* dead, float* pooled,
                           int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                          const float* snap, void* stream) {
+                          const float* snap, void* stream, bool pooled_f16) {
     qsa_tree_idx_restore_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap);
+        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap, pooled_f16);
     check("qsa_tree_idx_restore");
 }
 
@@ -993,6 +1044,14 @@ void qsa_tree_remap_sel(int32_t* sel_b, int n_entries, const int32_t* step0, int
     const int blocks = std::min(64, (n_entries + 255) / 256);
     qsa_tree_remap_sel_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(sel_b, n_entries, step0, fork, parent, n_b);
     check("qsa_tree_remap_sel");
+}
+
+void qsa_tree_remap_sel_dyn(int32_t* sel, int cap, int T, const int32_t* step0, const int32_t* tree_cfg, void* stream) {
+    if (cap <= 0 || T <= 0 || tree_cfg == nullptr) return;
+    const int bx = std::min(16, (cap + 255) / 256);
+    qsa_tree_remap_sel_dyn_kernel<<<dim3((unsigned) bx, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(
+        sel, cap, T, step0, tree_cfg);
+    check("qsa_tree_remap_sel_dyn");
 }
 
 void copy_tree_R_rows(float* R, int64_t hcn, const int32_t* n_keep, const int32_t* rows_dev, void* stream) {
@@ -1560,15 +1619,15 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit,
-                       int tree_fork, int tree_parent) {
+                       int tree_fork, int tree_parent, const int32_t* tree_cfg) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
         (commit && (n_tok != 1 || t_begin != 0)) ||
-        (tree_fork > 0 && (t_begin != 0 || commit || tree_parent < 0 || tree_fork <= tree_parent || tree_fork >= n_tok))) {
+        (tree_cfg == nullptr && tree_fork > 0 && (t_begin != 0 || commit || tree_parent < 0 || tree_fork <= tree_parent || tree_fork >= n_tok))) {
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, tree_fork, tree_parent);
+        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, tree_fork, tree_parent, tree_cfg);
     check("gdn_conv_l2_multi");
 }
 
@@ -1695,8 +1754,9 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out,
-                         int tree_fork, int tree_parent, const int32_t* rows_dev) {
+                         int tree_fork, int tree_parent, const int32_t* rows_dev, const int32_t* tree_cfg) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const bool is_tree = (tree_fork > 0) || (tree_cfg != nullptr);
     static const bool split = [] {
         const char* v = std::getenv("STRATA_GDN_SPLIT");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
@@ -1713,14 +1773,14 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }();
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyLongT ||
-        (tree_fork > 0 && (n_keep != nullptr || t_out_begin > 0 || tree_parent < 0 || tree_fork <= tree_parent || tree_fork >= n_tok))) {
+        (tree_cfg == nullptr && tree_fork > 0 && (n_keep != nullptr || t_out_begin > 0 || tree_parent < 0 || tree_fork <= tree_parent || tree_fork >= n_tok))) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
     if (rows_dev == nullptr && split && n_tok <= kVerifyMaxT &&
-        (tree_fork <= 0 ? (t_out_begin >= n_tok || n_tok - t_out_begin >= 2) : (n_tok >= 2 && t_out_begin == 0))) {
+        (!is_tree ? (t_out_begin >= n_tok || n_tok - t_out_begin >= 2) : (n_tok >= 2 && t_out_begin == 0))) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
-        if (tree_fork <= 0 && t_out_begin >= n_tok) {
+        if (!is_tree && t_out_begin >= n_tok) {
             if (n_tok > kVerifyNarrowT)
                 gdn_state_replay_kernel<kVerifyMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
@@ -1728,9 +1788,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
         } else {
-            if (tree_fork > 0)
+            if (is_tree)
                 gdn_step_split_kernel<true, true><<<grid, block, 0, (cudaStream_t) stream>>>(
-                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin, tree_fork, tree_parent);
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin, tree_fork, tree_parent, tree_cfg);
             else
                 gdn_step_split_kernel<true, false><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
@@ -1756,11 +1816,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
-    if (tree_fork > 0) {
+    if (is_tree) {
         if (xq) gdn_step_norm_multi_kernel<true, true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq, {}, tree_fork, tree_parent, nullptr);
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq, {}, tree_fork, tree_parent, nullptr, tree_cfg);
         else gdn_step_norm_multi_kernel<true, false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr, {}, tree_fork, tree_parent, nullptr);
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr, {}, tree_fork, tree_parent, nullptr, tree_cfg);
     } else if (xq && t_out_begin < n_tok) {
         if (all_out) gdn_step_norm_multi_kernel<true, true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq, {}, 0, 0, rows_dev);

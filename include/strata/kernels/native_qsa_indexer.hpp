@@ -61,11 +61,28 @@ struct QsaIndexerLayers {
     float* dead[kMax] = {};
     float* pooled[kMax] = {};
     int32_t* block_pos[kMax] = {};
+    bool pooled_f16 = false;
 };
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream,
                                             const int32_t* rows_dev = nullptr);
+
+// Dynamic tree QSA indexer (single reusable CUDA graph per T):
+// 1. Append Branch A rows [0..fork), saving tail[3*128] right after `parent` into `tail_br`.
+void native_qsa_indexer_append_tree_a_dyn(const float* raw, const int32_t* step_tree, int pos_stride,
+                                          const int32_t* tree_cfg, float* tail_br, int32_t pos_base,
+                                          const float* gamma, float epsilon, const QsaIndexerBuffers& buffers,
+                                          const QsaShapes& shapes, int64_t max_cells, const RopeScaling& scaling,
+                                          void* stream);
+
+// 2. Patch `scores[t * max_blocks + b]` for Branch B / sibling-leaf rows t in [fork..T) on any block b
+//    completed after `parent`, so qsa_block_scores + qsa_block_topk only run ONCE per layer for all T rows.
+void native_qsa_indexer_fix_tree_scores_dyn(const float* raw, const float* q_idx, const int32_t* step_tree,
+                                            const int32_t* tree_cfg, const float* tail_br, int32_t pos_base,
+                                            const float* gamma, float epsilon, int64_t max_cells, int64_t max_blocks,
+                                            bool pooled_f16, const QsaShapes& shapes, const RopeScaling& scaling,
+                                            float* scores, void* stream);
 
 } // namespace strata::kernels

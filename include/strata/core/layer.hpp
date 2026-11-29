@@ -243,6 +243,7 @@ struct QsaState {
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
     bool idx_peer_owned = false;     ///< TP=2 QSA Indexer split: peer GPU owns `idx_pooled` and pushes `sel_` over BAR1 P2P
+    bool idx_pooled_f16 = false;     ///< Rewrite 3B (STRATA_IDX_FP16=1): `idx_pooled` stored as FP16 (half VRAM & 2x score BW)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -282,6 +283,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 void qsa_set_tp_idx_split_rank(int dev, int tp_rank);
 bool qsa_tp_idx_owns_on_current_dev(int64_t qi);
 bool qsa_tp_idx_split_active_on_current_dev();
+bool qsa_idx_pooled_f16_enabled();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully

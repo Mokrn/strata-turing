@@ -328,12 +328,16 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
     out_tok2_ = (int32_t*) dd + 32;      // Phase 2A: 2nd-best candidate tokens at +32 ints
     out_prob2_ = (float*) dd + 48;       // Phase 2A: 2nd-best probabilities at +48 ints
+    out_tok3_ = (int32_t*) dd + 64;      // Rewrite 5: 3rd-best candidate tokens at +64 ints
+    out_prob3_ = (float*) dd + 80;       // Rewrite 5: 3rd-best probabilities at +80 ints
+    out_tok4_ = (int32_t*) dd + 96;      // Rewrite 5: 4th-best candidate tokens at +96 ints
+    out_prob4_ = (float*) dd + 112;      // Rewrite 5: 4th-best probabilities at +112 ints
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -840,7 +844,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0", out_tok2_, out_prob2_);
+                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0",
+                   out_tok2_, out_prob2_, out_tok3_, out_prob3_, out_tok4_, out_prob4_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -1483,6 +1488,10 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
         last_tok2_[i] = made ? ((volatile int32_t*) h_out_)[32 + i] : -1;
         last_prob2_[i] = made ? ((volatile float*) h_out_)[48 + i] : 0.0f;
+        last_tok3_[i] = made ? ((volatile int32_t*) h_out_)[64 + i] : -1;
+        last_prob3_[i] = made ? ((volatile float*) h_out_)[80 + i] : 0.0f;
+        last_tok4_[i] = made ? ((volatile int32_t*) h_out_)[96 + i] : -1;
+        last_prob4_[i] = made ? ((volatile float*) h_out_)[112 + i] : 0.0f;
     }
     if (timing_) {
         float ms = 0;
@@ -1563,6 +1572,10 @@ bool Dflash2Drafter::draft_block_only(int64_t anchor_pos, int32_t anchor, int32_
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
         last_tok2_[i] = made ? ((volatile int32_t*) h_out_)[32 + i] : -1;
         last_prob2_[i] = made ? ((volatile float*) h_out_)[48 + i] : 0.0f;
+        last_tok3_[i] = made ? ((volatile int32_t*) h_out_)[64 + i] : -1;
+        last_prob3_[i] = made ? ((volatile float*) h_out_)[80 + i] : 0.0f;
+        last_tok4_[i] = made ? ((volatile int32_t*) h_out_)[96 + i] : -1;
+        last_prob4_[i] = made ? ((volatile float*) h_out_)[112 + i] : 0.0f;
     }
     if (timing_) {
         float ms = 0;

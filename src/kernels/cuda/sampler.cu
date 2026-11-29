@@ -1805,8 +1805,8 @@ tp2_head_merge_kernel(const int2* __restrict__ local_out0, const int2* __restric
         if (greedy_pick) {
             if (lane == 0) out[t] = sh_ids[t][0];
         } else {
-            const int t_rel = (cfg.fork > 0 && t >= cfg.fork) ? (t - cfg.fork) : t;
-            int* out_base = (cfg.fork > 0 && t >= cfg.fork) ? (out + cfg.fork) : out;
+            const int t_rel = (cfg.fork > 0 && t >= cfg.fork) ? (cfg.multi_sib ? 0 : (t - cfg.fork)) : t;
+            int* out_base = (cfg.fork > 0 && t >= cfg.fork) ? (cfg.multi_sib ? (out + t) : (out + cfg.fork)) : out;
             sampled_tail_warp(sh_ids[t], sh_log[t], k, p, t_rel, out_base, sh_ex[t]);
         }
     }
@@ -1854,7 +1854,7 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
                            int n_tokens, int full_vocab, const int* hist0_dev, const int* hist1_dev,
                            int history_len, const SamplerParams& p0_in, const SamplerParams& p1_in, int fork,
                            uint32_t seq, void* local_out0, void* local_out1, void* scratch0, void* scratch1,
-                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped) {
+                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib) {
     if (n_tokens <= 0 || n_tokens > 16 || local_n0 <= 0 || local_n1 <= 0 ||
         scratch0 == nullptr || scratch1 == nullptr || local_out0 == nullptr || local_out1 == nullptr ||
         p2p_arg0 == nullptr || p2p_flag0 == nullptr)
@@ -1874,6 +1874,7 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
     cfg.active = 1;
     cfg.n_vocab = full_vocab;
     cfg.seq = seq;
+    cfg.multi_sib = multi_sib ? 1 : 0;
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);

@@ -443,7 +443,36 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty() && !st.idx_peer_owned) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (st.idx_pooled_f16) {
+                std::vector<uint16_t> h16((size_t) g.idx_key_dim);
+                const float* src = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+                for (int64_t k = 0; k < g.idx_key_dim; ++k) {
+                    uint32_t u;
+                    std::memcpy(&u, &src[k], 4);
+                    const uint32_t sign = (u >> 16) & 0x8000u;
+                    const int exp = (int) ((u >> 23) & 0xffu) - 127 + 15;
+                    const uint32_t mant = u & 0x7fffffu;
+                    uint16_t h;
+                    if (exp <= 0) {
+                        if (exp < -10) h = (uint16_t) sign;
+                        else {
+                            const uint32_t m = (mant | 0x800000u) >> (14 - exp);
+                            h = (uint16_t) (sign | ((m + ((m >> 1) & 1u)) >> 1));
+                        }
+                    } else if (exp >= 31) {
+                        h = (uint16_t) (sign | 0x7c00u | (mant ? 1u : 0u));
+                    } else {
+                        const uint32_t r = mant + 0x0fffu + ((mant >> 13) & 1u);
+                        h = (r & 0x800000u) ? (uint16_t) (sign | ((uint32_t) (exp + 1) << 10))
+                                            : (uint16_t) (sign | ((uint32_t) exp << 10) | (r >> 13));
+                    }
+                    h16[(size_t) k] = h;
+                }
+                if (!copy(reinterpret_cast<uint16_t*>(st.idx_pooled) + row * g.idx_key_dim, h16.data(),
+                          h16.size() * 2, error)) return false;
+            } else {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
@@ -474,7 +503,13 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty() && !b.idx_peer_owned) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (b.idx_pooled_f16) {
+                if (!acopy(reinterpret_cast<uint16_t*>(b.idx_pooled) + row * g.idx_key_dim,
+                           reinterpret_cast<const uint16_t*>(a.idx_pooled) + row * g.idx_key_dim,
+                           (size_t) g.idx_key_dim * 2)) return false;
+            } else {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            }
         }
     }
     const size_t tokens = ids.size();

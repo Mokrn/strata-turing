@@ -3730,18 +3730,28 @@ static int dense_i8_tc_min_t() {
     return v;
 }
 
-static bool dense_i8_tc_opt_in() {
-    static const bool on = [] {
+static int dense_i8_tc_env_mode() {
+    // -1 = unset (auto: sm_86+ cp.async Q4_K/Q5_K at ncols >= 5, where cp.async mma.sync is 1.2x-1.57x faster and
+    //             immune to STRATA_Q8_PACKED), 0 = force off, 1 = force on for all dense_i8_tc types at >= min_t.
+    static const int mode = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC");
-        return e != nullptr && e[0] == '1';
+        if (e == nullptr || e[0] == '\0') return -1;
+        return e[0] == '1' ? 1 : 0;
     }();
-    return on;
+    return mode;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    if (dense_i8_tc_opt_in() && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+    const int tc_mode = dense_i8_tc_env_mode();
+    const bool tc_packed = (ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
+                           (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0);
+    const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
+                           ncols >= 5 && ncols <= 16 && n_out >= 1024 && (n_in % 256 == 0) &&
+                           (((uintptr_t) weights & 15u) == 0u) && dense_i8_tc_decode_enabled();
+    const bool tc_opt = (tc_mode == 1) && !tc_packed && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
+                        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
+    if (tc_auto_k || tc_opt) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
@@ -4189,8 +4199,12 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
-    if (dense_i8_tc_opt_in() && g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+    const int tc_mode = dense_i8_tc_env_mode();
+    const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
+                           ncols >= 5 && n_out >= 1024 && dense_i8_tc_decode_enabled();
+    const bool tc_opt = (tc_mode == 1) && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
+                        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
+    if ((tc_auto_k || tc_opt) && g_tune_rows == 0) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

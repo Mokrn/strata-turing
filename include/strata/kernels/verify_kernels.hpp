@@ -36,7 +36,7 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false,
-                       int tree_fork = 0, int tree_parent = 0);
+                       int tree_fork = 0, int tree_parent = 0, const int32_t* tree_cfg = nullptr);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream,
                      const int32_t* rows_dev = nullptr);
@@ -68,7 +68,8 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
-                         int tree_fork = 0, int tree_parent = 0, const int32_t* rows_dev = nullptr);
+                         int tree_fork = 0, int tree_parent = 0, const int32_t* rows_dev = nullptr,
+                         const int32_t* tree_cfg = nullptr);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -189,12 +190,13 @@ void argmax_top2_prob(const float* logits, int n_vocab, void* scratch, int32_t* 
                       int32_t* out2, float* prob2, void* stream, const int32_t* row_dev = nullptr);
 void qsa_tree_idx_snap(const int32_t* step0, const float* tail, const float* dead, const float* pooled,
                        const int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                       float* snap, void* stream);
+                       float* snap, void* stream, bool pooled_f16 = false);
 void qsa_tree_idx_restore(const int32_t* step0, float* tail, float* dead, float* pooled,
                           int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                          const float* snap, void* stream);
+                          const float* snap, void* stream, bool pooled_f16 = false);
 void qsa_tree_remap_sel(int32_t* sel_b, int n_entries, const int32_t* step0, int fork, int parent,
                         int n_b, void* stream);
+void qsa_tree_remap_sel_dyn(int32_t* sel, int cap, int T, const int32_t* step0, const int32_t* tree_cfg, void* stream);
 void copy_tree_R_rows(float* R, int64_t hcn, const int32_t* n_keep, const int32_t* rows_dev, void* stream);
 /// Conditional MTP graph gate: sets conditional handle to 1 when probs[*row_dev] >= *min_p_ptr, else 0 (writing -2 to out_mapped[step_idx + 1] if non-null).
 void mtp_cond_gate(const float* probs, const int32_t* row_dev, const float* min_p_ptr,

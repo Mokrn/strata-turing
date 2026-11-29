@@ -156,6 +156,10 @@ public:
     /// Phase 2A: exact 2nd-best candidate token & probability from the last draft() round (zero extra latency).
     int32_t last_top2(int i) const { return (i >= 0 && i < kDrafts) ? last_tok2_[i] : -1; }
     float last_top2_prob(int i) const { return (i >= 0 && i < kDrafts) ? last_prob2_[i] : 0.0f; }
+    int32_t last_top3(int i) const { return (i >= 0 && i < kDrafts) ? last_tok3_[i] : -1; }
+    float last_top3_prob(int i) const { return (i >= 0 && i < kDrafts) ? last_prob3_[i] : 0.0f; }
+    int32_t last_top4(int i) const { return (i >= 0 && i < kDrafts) ? last_tok4_[i] : -1; }
+    float last_top4_prob(int i) const { return (i >= 0 && i < kDrafts) ? last_prob4_[i] : 0.0f; }
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -247,10 +251,10 @@ private:
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
-    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_prob2_ = nullptr;
-    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_tok2_ = nullptr;
-    int32_t last_tok2_[kDrafts] = {};
-    float last_prob2_[kDrafts] = {};
+    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_prob2_ = nullptr, *out_prob3_ = nullptr, *out_prob4_ = nullptr;
+    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_tok2_ = nullptr, *out_tok3_ = nullptr, *out_tok4_ = nullptr;
+    int32_t last_tok2_[kDrafts] = {}, last_tok3_[kDrafts] = {}, last_tok4_[kDrafts] = {};
+    float last_prob2_[kDrafts] = {}, last_prob3_[kDrafts] = {}, last_prob4_[kDrafts] = {};
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t blk_exec_ = nullptr;   ///< Phase 2C: stateless block-only graph (no context branch)

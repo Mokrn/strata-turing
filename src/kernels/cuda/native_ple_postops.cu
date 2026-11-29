@@ -154,23 +154,30 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
     const size_t t = i / D, d = i % D;
     gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
-__device__ __forceinline__ int ple_tree_back(int t, int back, int fork, int parent) {
+__device__ __forceinline__ int ple_tree_back(int t, int back, int fork, int parent, int multi_sib = 0) {
     if (fork <= 0) return t - back;
     int cur = t;
-    for (int s = 0; s < back; ++s) cur = (cur == fork) ? parent : (cur - 1);
+    for (int s = 0; s < back; ++s) {
+        if (multi_sib && cur >= fork) cur = parent;
+        else cur = (cur == fork) ? parent : (cur - 1);
+    }
     return cur;
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 template <bool TREE>
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T, int fork, int parent) {
+                                           float* hidden, const float* gated, int T, int fork, int parent,
+                                           const int32_t* tree_cfg = nullptr) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
+    const int fk = (TREE && tree_cfg != nullptr) ? tree_cfg[0] : fork;
+    const int par = (TREE && tree_cfg != nullptr) ? tree_cfg[1] : parent;
+    const int msib = (TREE && tree_cfg != nullptr) ? tree_cfg[2] : 0;
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int p = TREE ? ple_tree_back(t, 9 - 3 * k, fork, parent) : (t - 9 + 3 * k);
+        const int p = TREE ? ple_tree_back(t, 9 - 3 * k, fk, par, msib) : (t - 9 + 3 * k);
         const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
         const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, wk);
@@ -197,9 +204,12 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
 // the values T history advances (ple_history_advance) leave
 template <bool TREE>
 __global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap,
-                                          int fork, int parent) {
+                                          int fork, int parent, const int32_t* tree_cfg = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
+    const int fk = (TREE && tree_cfg != nullptr) ? tree_cfg[0] : fork;
+    const int par = (TREE && tree_cfg != nullptr) ? tree_cfg[1] : parent;
+    const int msib = (TREE && tree_cfg != nullptr) ? tree_cfg[2] : 0;
     float h0[HISTORY];
 #pragma unroll
     for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
@@ -207,13 +217,13 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
         float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
 #pragma unroll
         for (int r = 0; r < HISTORY; ++r) {
-            const int p = TREE ? ple_tree_back(t, HISTORY - 1 - r, fork, parent) : (r + t + 1 - HISTORY);
+            const int p = TREE ? ple_tree_back(t, HISTORY - 1 - r, fk, par, msib) : (r + t + 1 - HISTORY);
             out[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[HISTORY + p];
         }
     }
 #pragma unroll
     for (int r = 0; r < HISTORY; ++r) {
-        const int p = TREE ? ple_tree_back(T - 1, HISTORY - 1 - r, fork, parent) : (r + T - HISTORY);
+        const int p = TREE ? ple_tree_back(T - 1, HISTORY - 1 - r, fk, par, msib) : (r + T - HISTORY);
         history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[HISTORY + p];
     }
 }
@@ -283,7 +293,7 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
-                                   int tree_fork, int tree_parent) {
+                                   int tree_fork, int tree_parent, const int32_t* tree_cfg) {
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate || !snap)
         throw std::invalid_argument("native PLE postops batch (snapshots): null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
@@ -294,12 +304,12 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    if (tree_fork > 0) {
-        conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, tree_fork, tree_parent);
-        history_batch_snap_kernel<true><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, tree_fork, tree_parent);
+    if (tree_fork > 0 || tree_cfg != nullptr) {
+        conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, tree_fork, tree_parent, tree_cfg);
+        history_batch_snap_kernel<true><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, tree_fork, tree_parent, tree_cfg);
     } else {
-        conv_residual_batch_kernel<false><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, 0, 0);
-        history_batch_snap_kernel<false><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, 0, 0);
+        conv_residual_batch_kernel<false><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, 0, 0, nullptr);
+        history_batch_snap_kernel<false><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, 0, 0, nullptr);
     }
     launch_check();
 }

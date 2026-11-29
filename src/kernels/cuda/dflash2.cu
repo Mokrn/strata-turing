@@ -1143,7 +1143,9 @@ template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
-                              int32_t* __restrict__ out_tok2, float* __restrict__ out_prob2) {
+                              int32_t* __restrict__ out_tok2, float* __restrict__ out_prob2,
+                              int32_t* __restrict__ out_tok3, float* __restrict__ out_prob3,
+                              int32_t* __restrict__ out_tok4, float* __restrict__ out_prob4) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1175,11 +1177,14 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
         }
         __syncthreads();
         if (tid == 0) {
-            int bj = 0, bj2 = 1;
-            float bv = sc[0], bv2 = -INFINITY;
+            int bj = 0, bj2 = 1, bj3 = 2, bj4 = 3;
+            float bv = sc[0], bv2 = -INFINITY, bv3 = -INFINITY, bv4 = -INFINITY;
             for (int j = 1; j < kDf2TopK; ++j) {
-                if (sc[j] > bv) { bv2 = bv; bj2 = bj; bv = sc[j]; bj = j; }
-                else if (sc[j] > bv2) { bv2 = sc[j]; bj2 = j; }
+                const float v = sc[j];
+                if (v > bv) { bv4 = bv3; bj4 = bj3; bv3 = bv2; bj3 = bj2; bv2 = bv; bj2 = bj; bv = v; bj = j; }
+                else if (v > bv2) { bv4 = bv3; bj4 = bj3; bv3 = bv2; bj3 = bj2; bv2 = v; bj2 = j; }
+                else if (v > bv3) { bv4 = bv3; bj4 = bj3; bv3 = v; bj3 = j; }
+                else if (v > bv4) { bv4 = v; bj4 = j; }
             }
             float z = 0.0f;
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
@@ -1187,6 +1192,10 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             out_prob[i] = 1.0f / z;
             if (out_tok2 != nullptr) out_tok2[i] = tok[i * kDf2TopK + bj2];
             if (out_prob2 != nullptr) out_prob2[i] = __expf(bv2 - bv) / z;
+            if (out_tok3 != nullptr) out_tok3[i] = tok[i * kDf2TopK + bj3];
+            if (out_prob3 != nullptr) out_prob3[i] = __expf(bv3 - bv) / z;
+            if (out_tok4 != nullptr) out_tok4[i] = tok[i * kDf2TopK + bj4];
+            if (out_prob4 != nullptr) out_prob4[i] = __expf(bv4 - bv) / z;
             prev = out_tok[i];
         }
         __syncthreads();
@@ -1696,10 +1705,12 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
-                int32_t* out_tok2, float* out_prob2) {
+                int32_t* out_tok2, float* out_prob2,
+                int32_t* out_tok3, float* out_prob3,
+                int32_t* out_tok4, float* out_prob4) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2);
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4);
     check("select");
 }
 

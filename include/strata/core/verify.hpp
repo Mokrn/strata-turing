@@ -132,9 +132,10 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
-    /// 1-fork speculative tree verification: Branch A [0..fork-1], Branch B [fork..T-1] anchored at `parent` (0 or 1).
+    /// Speculative tree verification: Branch A [0..fork-1], Branch B [fork..T-1] anchored at `parent`.
+    /// When `multi_sib == true`, rows [fork..T-1] are independent sibling leaves all attached to `parent` (depth `parent+1`).
     bool run_tree(int T, int fork, int parent, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user,
-                  int32_t* out, std::string& err);
+                  int32_t* out, std::string& err, bool multi_sib = false);
     static bool tree_kv_supported(const SessionState& ss, const ModelGeometry& g);
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
@@ -525,7 +526,7 @@ private:
     bool capture_tree(int T, int fork, int parent, std::string& err);
     bool capture_common(int T, int fork, int parent, cudaGraphExec_t& dst_exec, std::string& err);
     bool run_common(int T, int fork, int parent, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user,
-                    int32_t* out, std::string& err);
+                    int32_t* out, std::string& err, bool multi_sib = false);
     bool commit_common(int n_keep, const int32_t* win_rows, std::string& err);
     cudaGraphExec_t lookup_tree_exec(int T, int fork, int parent) const;
     // batch windows (see init_slots)
@@ -691,7 +692,7 @@ private:
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err,
-                   int fork = 0, int parent = 0);
+                   int fork = 0, int parent = 0, bool multi_sib = false);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
@@ -700,7 +701,7 @@ private:
     bool tp_head_owner_ = true;
     Verifier* tp_peer_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, int fork = 0, int parent = 0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, int fork = 0, int parent = 0, bool multi_sib = false);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
@@ -757,12 +758,16 @@ private:
     int tree_parent_rec_ = 0;
     int prelaunched_fork_ = 0;
     int prelaunched_parent_ = 0;
+    bool prelaunched_multi_sib_ = false;
     struct TreeExecEntry { cudaGraphExec_t exec = nullptr; uint64_t last_use = 0; };
     std::map<uint32_t, TreeExecEntry> exec_tree_;
     mutable uint64_t tree_use_tick_ = 0;
     int32_t* h_step_tree_ = nullptr;
     int32_t* m_step_tree_ = nullptr;
     int32_t* step_tree_ = nullptr;
+    int32_t* h_tree_cfg_ = nullptr;
+    int32_t* m_tree_cfg_ = nullptr;
+    int32_t* d_tree_cfg_ = nullptr;
     float* qsa_idx_snap_pre_ = nullptr;
     float* qsa_idx_snap_br_ = nullptr;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the

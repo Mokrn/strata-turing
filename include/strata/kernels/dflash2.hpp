@@ -105,7 +105,9 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false,
-                int32_t* out_tok2 = nullptr, float* out_prob2 = nullptr);
+                int32_t* out_tok2 = nullptr, float* out_prob2 = nullptr,
+                int32_t* out_tok3 = nullptr, float* out_prob3 = nullptr,
+                int32_t* out_tok4 = nullptr, float* out_prob4 = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

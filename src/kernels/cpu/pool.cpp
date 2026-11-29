@@ -1475,6 +1475,15 @@ void ExpertPool::async_wait() {
 
 void ExpertPool::dep_task(int i) {
     const NativeFmt& f = *nfmt_;
+    if (i < dep_n_act_) {
+        native_quant_act(f, pre_act_->x[i], pre_act_->dst[i]);
+        fused_act_done_.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    if (dep_n_act_ > 0) {
+        while (fused_act_done_.load(std::memory_order_acquire) < (uint32_t) dep_n_act_) strata_cpu_pause();
+        i -= dep_n_act_;
+    }
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
@@ -2011,9 +2020,21 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             const auto d = std::chrono::steady_clock::now();
             ms_multi_gu += std::chrono::duration<double, std::milli>(d - a).count();
         } else if (dep_on_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
-            if (batch_pre != nullptr) {
-                for (int t = 0; t < batch_pre->n_toks; ++t)
-                    native_quant_act(f, batch_pre->x[t], batch_pre->dst[t]);
+            static const bool dep_par_actq = [] {
+                const char* v = std::getenv("STRATA_DEP_PAR_ACTQ");
+                return v == nullptr || v[0] != '0';
+            }();
+            const bool do_par_act = dep_par_actq && batch_pre != nullptr && batch_pre->n_toks >= 2 && batch_pre->n_toks <= n_;
+            if (do_par_act) {
+                pre_act_ = batch_pre;
+                dep_n_act_ = batch_pre->n_toks;
+                fused_act_done_.store(0, std::memory_order_relaxed);
+            } else {
+                dep_n_act_ = 0;
+                if (batch_pre != nullptr) {
+                    for (int t = 0; t < batch_pre->n_toks; ++t)
+                        native_quant_act(f, batch_pre->x[t], batch_pre->dst[t]);
+                }
             }
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
@@ -2026,7 +2047,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
             }
             const auto a = std::chrono::steady_clock::now();
-            run_phase(11, nb * (dep_k_gu_ + dep_k_dn_));
+            run_phase(11, dep_n_act_ + nb * (dep_k_gu_ + dep_k_dn_));
+            dep_n_act_ = 0;
             const auto b = std::chrono::steady_clock::now();
             ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
         } else {

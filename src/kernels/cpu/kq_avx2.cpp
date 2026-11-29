@@ -343,6 +343,92 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, const float y
 }
 
 
+// ---- Q8_0 x Q8_0: Zen 2 2-row x 2-token zero-spill microkernel (4 independent FMA pipes, 2x fewer L1d act loads, 100% bit-exact)
+static void q8_0_dot_2r_nt2(const block_q8_0* x0, const block_q8_0* x1,
+                            int nb, const void* const* act, const float yd[][kSmallNb32], float res[2][2]) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(),
+           a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    const block_q8_0* y0 = (const block_q8_0*) act[0];
+    const block_q8_0* y1 = (const block_q8_0*) act[1];
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            _mm_prefetch((const char*) &x0[ib + 4], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[ib + 4], _MM_HINT_T0);
+        }
+        const float yd0 = yd[0][ib], yd1 = yd[1][ib];
+        const __m256i qy0 = _mm256_loadu_si256((const __m256i*) y0[ib].qs);
+        const __m256i qy1 = _mm256_loadu_si256((const __m256i*) y1[ib].qs);
+        {
+            const float xd = h2f(x0[ib].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x0[ib].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            a00 = _mm256_fmadd_ps(_mm256_set1_ps(xd * yd0), mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy0, qx), ones), a00);
+            a01 = _mm256_fmadd_ps(_mm256_set1_ps(xd * yd1), mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy1, qx), ones), a01);
+        }
+        {
+            const float xd = h2f(x1[ib].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x1[ib].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            a10 = _mm256_fmadd_ps(_mm256_set1_ps(xd * yd0), mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy0, qx), ones), a10);
+            a11 = _mm256_fmadd_ps(_mm256_set1_ps(xd * yd1), mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy1, qx), ones), a11);
+        }
+    }
+    res[0][0] = hsum_float_8(a00); res[0][1] = hsum_float_8(a01);
+    res[1][0] = hsum_float_8(a10); res[1][1] = hsum_float_8(a11);
+}
+
+// ---- Q8_0 x Q8_0: Zen 2 4-row x 1-token microkernel (4x fewer L1d act loads, 4 independent FMA pipes, 100% bit-exact)
+static void q8_0_dot_4r_nt1(const block_q8_0* x0, const block_q8_0* x1, const block_q8_0* x2, const block_q8_0* x3,
+                            int nb, const void* act0, const float* yd0, float res[4]) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(),
+           acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    const block_q8_0* ybase = (const block_q8_0*) act0;
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            _mm_prefetch((const char*) &x0[ib + 4], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[ib + 4], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x2[ib + 4], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x3[ib + 4], _MM_HINT_T0);
+        }
+        const float ydi = yd0[ib];
+        const __m256i qy = _mm256_loadu_si256((const __m256i*) ybase[ib].qs);
+        {
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x0[ib].qs);
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(x0[ib].d) * ydi),
+                                   mul_sum_us8_pairs_float(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx), ones), acc0);
+        }
+        {
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x1[ib].qs);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(x1[ib].d) * ydi),
+                                   mul_sum_us8_pairs_float(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx), ones), acc1);
+        }
+        {
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x2[ib].qs);
+            acc2 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(x2[ib].d) * ydi),
+                                   mul_sum_us8_pairs_float(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx), ones), acc2);
+        }
+        {
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) x3[ib].qs);
+            acc3 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(x3[ib].d) * ydi),
+                                   mul_sum_us8_pairs_float(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx), ones), acc3);
+        }
+    }
+    res[0] = hsum_float_8(acc0);
+    res[1] = hsum_float_8(acc1);
+    res[2] = hsum_float_8(acc2);
+    res[3] = hsum_float_8(acc3);
+}
+
+inline bool kq256_4r_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KQ256_4R");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 inline __m256 fast_exp_neg_avx2(__m256 x) {
     x = _mm256_max_ps(x, _mm256_set1_ps(-88.0f));
     x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
@@ -532,7 +618,30 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
             const int rb1 = std::min(r1, rb + tile_rows);
             for (int t0 = 0; t0 < ntb; t0 += 4) {
                 const int m = std::min(4, ntb - t0);
-                for (int r = rb; r < rb1; ++r) {
+                int r = rb;
+                if (type != 7 && kq256_4r_on()) {
+                    if (m == 1) {
+                        float s4[4];
+                        for (; r + 4 <= rb1; r += 4) {
+                            q8_0_dot_4r_nt1((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
+                                            (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
+                                            (const block_q8_0*) (w + (size_t) (r + 2) * row_bytes),
+                                            (const block_q8_0*) (w + (size_t) (r + 3) * row_bytes),
+                                            nb, act[tb + t0], yd[t0], s4);
+                            for (int k = 0; k < 4; ++k) out[tb + t0][r + k] = s4[k];
+                        }
+                    } else if (m == 2) {
+                        float s22[2][2];
+                        for (; r + 2 <= rb1; r += 2) {
+                            q8_0_dot_2r_nt2((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
+                                            (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
+                                            nb, act + tb + t0, yd + t0, s22);
+                            out[tb + t0 + 0][r + 0] = s22[0][0]; out[tb + t0 + 1][r + 0] = s22[0][1];
+                            out[tb + t0 + 0][r + 1] = s22[1][0]; out[tb + t0 + 1][r + 1] = s22[1][1];
+                        }
+                    }
+                }
+                for (; r < rb1; ++r) {
                     const uint8_t* row = w + (size_t) r * row_bytes;
                     if (type == 7) {
                         const auto* x = (const block_q5_1*) row;

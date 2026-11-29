@@ -101,7 +101,7 @@ struct TpHeadSampleCfg {
     int32_t n_vocab = 0;    // full unsharded vocabulary size (e.g. 248320)
     int32_t hist_len = 0;   // > 0 when (const int32_t*)(cfg + 1) holds T * hist_len penalty history ints
     uint32_t seq = 0;       // monotonic P2P sequence counter for p2p_head_flag(0)
-    uint32_t pad = 0;
+    int32_t multi_sib = 0;  // 1: rows [fork..T) are independent sibling leaves at pos0 + parent + 1
 };
 
 size_t tp2_head_sample_scratch_bytes(int max_rows);
@@ -120,7 +120,7 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
                            int n_tokens, int full_vocab, const int* hist0_dev, const int* hist1_dev,
                            int history_len, const SamplerParams& p0, const SamplerParams& p1, int fork,
                            uint32_t seq, void* local_out0, void* local_out1, void* scratch0, void* scratch1,
-                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped);
+                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib = false);
 
 // #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
 // tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).
@@ -152,12 +152,14 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
     }
 }
 
-/// Branch-exact penalty-history rows for a 2-branch speculative tree verify window:
+/// Branch-exact penalty-history rows for a speculative tree verify window:
 ///   - Branch A rows t in [0, fork): `tail[0..n_tail)` + `window[0..t]`
-///   - Branch B rows t in [fork, T): `tail[0..n_tail)` + `window[0..parent]` + `window[fork..t]`
+///   - Branch B rows t in [fork, T):
+///       * multi_sib == false: `tail[0..n_tail)` + `window[0..parent]` + `window[fork..t]`
+///       * multi_sib == true:  `tail[0..n_tail)` + `window[0..parent]` + `window[t]`
 /// Every row sees byte-for-byte the exact history linear autoregressive decoding would see along its branch.
 inline void penalty_rows_tree(const int32_t* tail, int64_t n_tail, const int32_t* window, int T, int fork, int parent,
-                              int h, int32_t* out) {
+                              int h, int32_t* out, bool multi_sib = false) {
     if (fork <= 0 || fork >= T || parent < 0 || parent >= fork) {
         penalty_rows(tail, n_tail, window, T, h, out);
         return;
@@ -166,7 +168,7 @@ inline void penalty_rows_tree(const int32_t* tail, int64_t n_tail, const int32_t
     const int64_t prefix_n = parent + 1;                            // window[0..parent]
     for (int t = fork; t < T; ++t) {
         int32_t* row = out + (size_t) t * (size_t) h;
-        const int64_t br_n = (t - fork) + 1;                        // window[fork..t]
+        const int64_t br_n = multi_sib ? 1 : ((t - fork) + 1);      // window[t] or window[fork..t]
         const int64_t avail = n_tail + prefix_n + br_n;
         const int take = (int) std::min<int64_t>(h, avail);
         std::fill(row, row + (h - take), -1);
@@ -176,7 +178,11 @@ inline void penalty_rows_tree(const int32_t* tail, int64_t n_tail, const int32_t
                 row[h - take + j] = tail[i];
             } else {
                 const int64_t w = i - n_tail;
-                row[h - take + j] = w < prefix_n ? window[w] : window[fork + (w - prefix_n)];
+                if (w < prefix_n) {
+                    row[h - take + j] = window[w];
+                } else {
+                    row[h - take + j] = multi_sib ? window[t] : window[fork + (w - prefix_n)];
+                }
             }
         }
     }

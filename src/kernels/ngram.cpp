@@ -809,9 +809,10 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    auto copy_row = [data, n_rows](uint32_t row, uint8_t* o) {
+        if (row >= n_rows) {
             // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
             // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
@@ -819,7 +820,76 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                 std::memset(blk, 0, 2);
                 std::memset(blk + 2, 0x88, 16);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        } else {
+            std::memcpy(o, data + (size_t) row * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        }
+    };
+    // Parallelize large in-memory/mmap prompt batches (n >= 1024 rows = >= 64 tokens) across up to 8 CPU threads,
+    // matching gather_batch(): each row reads immutable `data` and writes disjoint `out + i * PLE_ROW_BYTES`
+    // (100% bit-exact to the serial loop while eliminating the ~60-77 ms single-thread PLE gather stall).
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    const unsigned n_thr = (n >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    if (n_thr > 1u) {
+        const bool in_ram = impl_->locked || impl_->faulted;
+        constexpr size_t kWin = 4096;
+        auto hint = [&](size_t a, size_t b) {
+            if (!g_ple_prefetch) return;
+#if defined(_WIN32)
+            WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+            ULONG_PTR k = 0;
+            for (size_t i = a; i < b; ++i) {
+                if (rows[i] >= n_rows) continue;
+                ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * PLE_ROW_BYTES);
+                ranges[k].NumberOfBytes = PLE_ROW_BYTES;
+                ++k;
+            }
+            if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+#else
+            for (size_t i = a; i < b; ++i) {
+                if (rows[i] >= n_rows) continue;
+                const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * PLE_ROW_BYTES);
+                const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+                (void) madvise((void*) p0, (size_t) (r0 + PLE_ROW_BYTES - p0), MADV_WILLNEED);
+            }
+#endif
+        };
+        if (in_ram) {
+            const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+            std::vector<std::thread> workers;
+            workers.reserve(use_thr - 1u);
+            auto work = [&](unsigned tid) {
+                const size_t lo = (n * tid) / use_thr;
+                const size_t hi = (n * (tid + 1u)) / use_thr;
+                for (size_t i = lo; i < hi; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
+            };
+            for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+            work(0u);
+            for (auto& th : workers) th.join();
+        } else {
+            hint(0, std::min(n, kWin));
+            for (size_t w = 0; w < n; w += kWin) {
+                if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+                const size_t e = std::min(n, w + kWin);
+                const size_t cnt = e - w;
+                const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((cnt + 255) / 256));
+                if (use_thr <= 1u) {
+                    for (size_t i = w; i < e; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(use_thr - 1u);
+                    auto work = [&](unsigned tid) {
+                        const size_t lo = w + (cnt * tid) / use_thr;
+                        const size_t hi = w + (cnt * (tid + 1u)) / use_thr;
+                        for (size_t i = lo; i < hi; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
+                    };
+                    for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                    work(0u);
+                    for (auto& th : workers) th.join();
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
