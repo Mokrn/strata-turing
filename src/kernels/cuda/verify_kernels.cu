@@ -814,7 +814,7 @@ __global__ void mtp_branch_prep_kernel(float* __restrict__ dst_R, const float* _
 __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, const float* __restrict__ tail,
                                          const float* __restrict__ dead, const float* __restrict__ pooled,
                                          const int32_t* __restrict__ block_pos, int64_t max_blocks,
-                                         int idx_dim, int idx_block, float* __restrict__ snap) {
+                                         int idx_dim, int idx_block, float* __restrict__ snap, bool pooled_f16) {
     const int tid = threadIdx.x;
     const int tail_n = (idx_block - 1) * idx_dim;
     for (int i = tid; i < tail_n; i += blockDim.x) snap[i] = tail[i];
@@ -826,7 +826,9 @@ __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, cons
     for (int bi = 0; bi < 5; ++bi) {
         const int64_t b = b0 + bi < max_blocks ? (b0 + bi) : (max_blocks - 1);
         for (int i = tid; i < idx_dim; i += blockDim.x)
-            snap_pool[bi * idx_dim + i] = b >= 0 ? pooled[b * idx_dim + i] : 0.0f;
+            if (b < 0) snap_pool[bi * idx_dim + i] = 0.0f;
+            else if (pooled_f16) snap_pool[bi * idx_dim + i] = __half2float(reinterpret_cast<const __half*>(pooled)[b * idx_dim + i]);
+            else snap_pool[bi * idx_dim + i] = pooled[b * idx_dim + i];
     }
     if (tid == 0) snap_pool[5 * idx_dim] = __int_as_float(block_pos[0]);
 }
@@ -834,7 +836,7 @@ __global__ void qsa_tree_idx_snap_kernel(const int32_t* __restrict__ step0, cons
 __global__ void qsa_tree_idx_restore_kernel(const int32_t* __restrict__ step0, float* __restrict__ tail,
                                             float* __restrict__ dead, float* __restrict__ pooled,
                                             int32_t* __restrict__ block_pos, int64_t max_blocks,
-                                            int idx_dim, int idx_block, const float* __restrict__ snap) {
+                                            int idx_dim, int idx_block, const float* __restrict__ snap, bool pooled_f16) {
     const int tid = threadIdx.x;
     const int tail_n = (idx_block - 1) * idx_dim;
     for (int i = tid; i < tail_n; i += blockDim.x) tail[i] = snap[i];
@@ -847,7 +849,8 @@ __global__ void qsa_tree_idx_restore_kernel(const int32_t* __restrict__ step0, f
         const int64_t b = b0 + bi;
         if (b >= 0 && b < max_blocks) {
             for (int i = tid; i < idx_dim; i += blockDim.x)
-                pooled[b * idx_dim + i] = snap_pool[bi * idx_dim + i];
+                if (pooled_f16) reinterpret_cast<__half*>(pooled)[b * idx_dim + i] = __float2half_rn(snap_pool[bi * idx_dim + i]);
+                else pooled[b * idx_dim + i] = snap_pool[bi * idx_dim + i];
         }
     }
     if (tid == 0) block_pos[0] = __float_as_int(snap_pool[5 * idx_dim]);
@@ -973,17 +976,17 @@ void mtp_branch_prep(float* dst_R, const float* src_R, int64_t hcn, int32_t* dst
 
 void qsa_tree_idx_snap(const int32_t* step0, const float* tail, const float* dead, const float* pooled,
                        const int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                       float* snap, void* stream) {
+                       float* snap, void* stream, bool pooled_f16) {
     qsa_tree_idx_snap_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap);
+        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap, pooled_f16);
     check("qsa_tree_idx_snap");
 }
 
 void qsa_tree_idx_restore(const int32_t* step0, float* tail, float* dead, float* pooled,
                           int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                          const float* snap, void* stream) {
+                          const float* snap, void* stream, bool pooled_f16) {
     qsa_tree_idx_restore_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap);
+        step0, tail, dead, pooled, block_pos, max_blocks, idx_dim, idx_block, snap, pooled_f16);
     check("qsa_tree_idx_restore");
 }
 

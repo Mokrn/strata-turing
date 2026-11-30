@@ -412,6 +412,16 @@ private:
     alignas(64) std::atomic<uint32_t> fused_p6_done_{0};
     void drain_fused_multi(int tid, int nt_total, uint32_t epoch, bool is_host);
     std::vector<SplitBufMulti> split_multi_;
+    // Wave 9 (from strata-ampere v1.5-v1.7): STRATA_POOL_DEP (mode_ == 11): per-expert Gate/Up -> L1 h-quant -> Down
+    struct DepExpert {
+        alignas(64) std::atomic<int> gu_left{0};
+        std::atomic<int> quant{0};
+    };
+    std::unique_ptr<DepExpert[]> dep_;
+    bool dep_on_ = true;
+    bool dep_fuse_hq_ = false;
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1, dep_n_act_ = 0;
+    void dep_task(int i);
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

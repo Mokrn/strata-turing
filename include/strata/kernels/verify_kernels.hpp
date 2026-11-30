@@ -188,10 +188,10 @@ void argmax_top2_prob(const float* logits, int n_vocab, void* scratch, int32_t* 
                       int32_t* out2, float* prob2, void* stream, const int32_t* row_dev = nullptr);
 void qsa_tree_idx_snap(const int32_t* step0, const float* tail, const float* dead, const float* pooled,
                        const int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                       float* snap, void* stream);
+                       float* snap, void* stream, bool pooled_f16 = false);
 void qsa_tree_idx_restore(const int32_t* step0, float* tail, float* dead, float* pooled,
                           int32_t* block_pos, int64_t max_blocks, int idx_dim, int idx_block,
-                          const float* snap, void* stream);
+                          const float* snap, void* stream, bool pooled_f16 = false);
 void qsa_tree_remap_sel(int32_t* sel_b, int n_entries, const int32_t* step0, int fork, int parent,
                         int n_b, void* stream);
 void copy_tree_R_rows(float* R, int64_t hcn, const int32_t* n_keep, const int32_t* rows_dev, void* stream);
