@@ -360,6 +360,9 @@ private:
     std::array<double, kPBuckets> tb_ok_{}, tb_n_{};       // 1-fork Branch B root hits / misses where Branch A missed at parent
     double draft_branch_ms_ = 0.35;                        // EMA cost of 1 secondary branch draft pass (ms)
     double draft_branch_n_ = 0.0;
+    double live_cost_scale_ = 1.0;
+    double live_eff_cost_ms(int t) const;
+    void update_live_cost_scale(int t, double round_ms);
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
     // Gated proposals (observe_committed / defer_cost / apply_costs); all zero or empty on any other path.
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> tried_{};      // lookup windows of that size run with no time yet

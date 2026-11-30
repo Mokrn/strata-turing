@@ -721,6 +721,14 @@ inline int64_t cpu_share_max() {
         return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();
     return v;
 }
+inline int tp2_cold_pct0() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_TP2_COLD_PCT");
+        if (e == nullptr || e[0] == '\0') return -1;
+        return std::clamp(std::atoi(e), 50, 90);
+    }();
+    return v;
+}
 // On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
 // one stage at a time takes it for a chunk, the other reads its chunk with the GPU alone.
 std::atomic<bool> g_cpu_pool_busy{false};
@@ -4097,6 +4105,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t LB = stage_lb_, LE = stage_le_;
     uint32_t& tp_step = m.tp_step_cur;
     const size_t tp_mask_bytes = (size_t) g.n_layers * (size_t) g.n_expert;
+    const int req_cold_pct = tp2_cold_pct0();
+    const int cold_pct0 = (req_cold_pct >= 50) ? req_cold_pct : (cpu_share_on() ? 67 : 50);
+    const bool tp2_use_bias = (m.tp != nullptr) && cpu_share_on() && (n < cpu_share_max()) && (cold_pct0 != 50);
     auto tp_owns_expert = [&](int64_t l, int32_t e) -> bool {
         if (m.tp == nullptr) return true;
         const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
@@ -4105,6 +4116,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (r_self && r_peer) return (((l + e) & 1) == m.tp_rank);
         if (r_self || r_peer) return r_self;
         const bool can_parallel = m.src != nullptr && (m.src->pinned(l, e) || !m.src->transient(l, e));
+        if (can_parallel && tp2_use_bias) {
+            const uint32_t h = (uint32_t) (((uint64_t) l * 131u + (uint64_t) e) % 100u);
+            const bool owner0 = h < (uint32_t) cold_pct0;
+            return (m.tp_rank == 0) ? owner0 : !owner0;
+        }
         return can_parallel ? (((l + e) & 1) == m.tp_rank) : (m.tp_rank == 0);
     };
     if (m.tp != nullptr) {

@@ -23556,6 +23556,29 @@ int main(int argc, char** argv) {
                     if (!clean.empty()) rolling_sfx->commit_turn(clean.data(), clean.size());
                 }
             }
+            static const int adapt_idle_swaps = [] {
+                const char* e = std::getenv("STRATA_ADAPT_IDLE_SWAPS");
+                return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
+            }();
+            if (adapt_idle_swaps > 0 && admit_slot < 0 && !cancelled && produced_n >= 16 &&
+                o.adapt_every > 0 && o.adapt_swaps > 0 && !drive.d.usage.empty() && !all_experts_resident) {
+                const auto t_id0 = Clock::now();
+                if (ajob) (void) adapt_tick(true);
+                apply_pending(true);
+                const int saved_swaps = o.adapt_swaps;
+                const int64_t sw0 = adapt_nswaps;
+                o.adapt_swaps = a_arena
+                    ? std::max(o.adapt_swaps, adapt_idle_swaps)
+                    : std::max(o.adapt_swaps, std::min(adapt_idle_swaps, 96));
+                const bool id_ok = adapt();
+                o.adapt_swaps = saved_swaps;
+                if (id_ok) apply_pending(true);
+                const int64_t promoted = adapt_nswaps - sw0;
+                const double id_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_id0).count();
+                if (promoted > 0)
+                    std::fprintf(stderr, "strata serve: idle post-turn rebalance: %lld hot experts promoted in %.1f ms\n",
+                                 (long long) promoted, id_ms);
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

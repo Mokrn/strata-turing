@@ -16,6 +16,7 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #endif
@@ -806,11 +807,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 }
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
-    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    const uint8_t* data = nullptr;
+    uint64_t n_rows = 0;
+    bool in_ram = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+        if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+        data = impl_->data;
+        n_rows = impl_->n_rows;
+        in_ram = impl_->locked || impl_->faulted;
+    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    const uint8_t* data = impl_->data;
-    const uint64_t n_rows = impl_->n_rows;
     auto copy_row = [data, n_rows](uint32_t row, uint8_t* o) {
         if (row >= n_rows) {
             // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
@@ -824,13 +831,9 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
             std::memcpy(o, data + (size_t) row * PLE_ROW_BYTES, PLE_ROW_BYTES);
         }
     };
-    // Parallelize large in-memory/mmap prompt batches (n >= 1024 rows = >= 64 tokens) across up to 8 CPU threads,
-    // matching gather_batch(): each row reads immutable `data` and writes disjoint `out + i * PLE_ROW_BYTES`
-    // (100% bit-exact to the serial loop while eliminating the ~60-77 ms single-thread PLE gather stall).
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (n >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
         constexpr size_t kWin = 4096;
         auto hint = [&](size_t a, size_t b) {
             if (!g_ple_prefetch) return;
@@ -858,6 +861,15 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
+#if defined(__linux__)
+                if (tid > 0) {
+                    cpu_set_t all;
+                    CPU_ZERO(&all);
+                    const unsigned lim = std::min<unsigned>(max_thr, CPU_SETSIZE);
+                    for (unsigned c = 0; c < lim; ++c) CPU_SET(c, &all);
+                    (void) sched_setaffinity(0, sizeof(all), &all);
+                }
+#endif
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
                 for (size_t i = lo; i < hi; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
@@ -891,6 +903,7 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     } else {
         for (size_t i = 0; i < n; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
     }
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
 }

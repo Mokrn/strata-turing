@@ -182,10 +182,41 @@ Ranked by **Engineering ROI × Real-World Impact** (assuming full permission to 
     - `PAR_DEP_ACTQ`: `decode_wt = 157.01 (+0.54%)`, `wall = 124.41`, `tok/win = 2.533`, `ms/win = 16.13` (variance from higher `tok/win`), `xids = 0`.
     - `FULL_STACK`: `decode_wt = 153.26`, `wall = 125.48`, `tok/win = 2.277`, `ms/win = 14.86 (-0.62%)`, `peak = 194.00`, `xids = 0` (0 non-finite resets).
 
+### 100%-Lossless Breakthroughs 1–4 Campaign (Post-`v1.7.0`, Verified on `192.168.10.91`)
+- **Breakthrough 3 (`STRATA_SPEC_LIVE_COST=1` — Cold-Expert-Aware Dynamic Spec Depth) & Breakthrough 4 (`STRATA_ADAPT_IDLE_SWAPS=256` — Idle Post-Turn Bulk Expert Rebalance) — VERIFIED KEEP (Opt-In)**:
+  - **Files**: `include/strata/spec/draft_policy.hpp`, `src/spec/draft_policy.cpp`, `src/program/generate.cpp`.
+  - **Mechanism**:
+    - `B3` (`STRATA_SPEC_LIVE_COST=1`): tracks EMA of `round_ms / cost_ms(T)` in `DraftPolicy` and scales incremental token cost `ct - c1` in `keep_draft`, `chain_snapshot`, `choose`, `chain`, and `choose_tree`.
+    - `B4` (`STRATA_ADAPT_IDLE_SWAPS=256`): runs one drained `adapt()` + `apply_pending(true)` batch swap right after `DONE` is flushed to stdout (post-turn tool-wait idle window). With `--adapt-every 1` already active, promotes ~5–65 lagging experts in `1.3–5.2 ms` post-turn (0 ms during decode).
+  - **175K 4-Turn Deterministic (`temp=0.0`) A/B over `v1.7.0 FULL_STACK` (`strata-iq3_s.log`)**:
+    - `BASE_V170`: `decode_wt = 158.23`, `mean = 159.02`, `wall = 124.16`, `tok/win = 2.670`, `ms/win = 16.87`, `xids = 0`.
+    - `B3_LIVE_COST`: `decode_wt = 160.14 (+1.21%)`, `wall = 124.98 (+0.66%)`, `tok/win = 2.705`, `ms/win = 16.89`, `xids = 0`.
+    - `B4_IDLE_REBAL`: `decode_wt = 157.44 (-0.50%)`, `wall = 121.57`, `rebal = 1×65 (5.2 ms)`, `xids = 0`.
+    - `B3_PLUS_B4`: **`decode_wt = 161.88 (+2.31%)`**, **`mean = 162.57 (+2.23%)`**, `wall = 125.17 (+0.81%)`, `tok/win = 2.794`, `rebal = 3× (27/5/13 experts in 1.3–2.7 ms)`, `xids = 0`.
+- **DEAD END #6 — Breakthrough 2 (`Rewrite 2`: `STRATA_PF_KV_SPARSE=1` Sparse-Union Prefill KV Resolve on TP2)** — **PROVEN NEGATIVE & REVERTED**:
+  - **Profiler Ground Truth (`STRATA_PREFILL_TIMING=1`, 175K `T=564` Agent follow-up turn)**:
+    - `BASE_STAGE`: `GPU timeline = 632 ms, wall = 641 ms` -> **`kv stage = 0.0 ms (0.0%)`** (because `STRATA_KV_PREFETCH=1` overlaps all 12 layers' `kv_stage_from_host` asynchronously behind **`wait copy = 351 ms (55.6%)`** expert H2D DMA!), `qsa attn = 8 ms (1.3%)`, `gemm gate/up = 103 ms`, `PLE = 73–105 ms`.
+    - `SPARSE_KV` (`kv_stream_resolve` in `q_batch = 8192/514 = 15` sub-batches): pushed `qsa attn` from **`8 ms → 100 ms` (`641 → 701 ms`, +60 ms slower!)** by serializing 38 tiny `resolve`+`qsa_prompt_attn_batch` launches per layer on `m.cs`, and introduced a non-bitwise `c2` drift. **Reverted cleanly from `kv_stream.hpp/cu` & `prefill.cpp`.**
+  - **Key Lesson**: On 50 GB CPU-offloaded TP2, follow-up prefill wall time at `T~500` is dominated by **`wait copy` (55.6%, cold expert PCIe DMA)** and **`PLE` (73–105 ms host gather)**, NOT `kv_stage`.
+- **DEAD END #7 — Breakthrough 1 (Small-Sample 25K Full-Weight Domain Fine-Tuning of DFlash2 Draft Model)** — **DROPPED ON UNSEEN 175K A/B**:
+  - Collected `25,016` Coding/`<think>`/Agent tokens (`28` trajectories, `1.60 GB` `STRATA_TAP_FILE` hidden taps) + BF16 PyTorch distillation (`AdamW`, unary CE + `candidate_selector` CE) on RTX 3080 20GB.
+  - **Offline Held-Out Short-Context Val (`val_n=164`)**: `E[acc]` rose `1.3841 → 1.4512 (+4.85%)`, `sel[0]` `56.7% → 62.2%`.
+  - **Unseen 175K Real Server A/B (4–6 turns/arm)**:
+    - `temp=0.0`: `BASE_DF2` `decode_wt=152.87, tok/win=2.496, acc=50.7% (1183/2334)` vs `TUNED_DF2` `decode_wt=147.91, tok/win=2.412, acc=48.5% (1038/2139)`.
+    - `temp=0.6, pp=1.5`: `BASE_DF2` `decode_wt=133.17, tok/win=1.858, acc=56.5%` vs `ALL_OPT` (`TUNED_DF2+B3+B4`) `decode_wt=131.37, tok/win=1.775, acc=56.3%`.
+  - **Root Cause**: `/root/Strata-data/dflash2/model.safetensors` is already Strata's large-corpus `strata1` checkpoint; updating all 603M parameters (including 248K-row codebooks) on only 25K short tokens overfit slightly and hurt unseen 175K generalization (`50.7% → 48.5%`). Original `qwen3.8-flash-next-dflash2.q4_0.pack` kept untouched.
+- **3-Engine Heterogeneous Prefill (`STRATA_PREFILL_CPU_SHARE=auto` + `STRATA_TP2_COLD_PCT=67`) + Lockless `PLE` Gather (`ngram.cpp`) — VERIFIED KEEP**:
+  - **Files**: `src/kernels/ngram.cpp` (`gather_raw_iq4nl` releases `impl_->mu` during `in_ram` gather and unpins worker threads from `--aux-cpus`), `src/prefill/prefill.cpp` (`tp2_cold_pct0()` biases non-resident cold-expert ownership `67:33` toward GPU 0 when `cpu_share_on()` so GPU 0 offloads excess cold experts to the 20-core CPU pool in lockstep with GPU 1).
+  - **175K 4-Turn Agent Follow-Up A/B (`parse_fu.py`, excluding initial 49s warmup, `temp=0.0`)**:
+    - `BASE_V170` (`CPU_SHARE=0`): `p_ms = 3640 ms` (`wait_copy = 392.1 ms`, `pf_wall = 764.6 ms`), `decode = 150.39 tok/s`, `turn_wall = 98.00 tok/s`, `xids = 0`.
+    - `CPU_SHARE_50` (`auto, PCT=50` — symmetric baseline): `p_ms = 4024 ms (+10.5% SLOWER!)` (`wait_copy = 340.0 ms`, `pf_wall = 843.8 ms`), `decode = 154.73 tok/s`, `turn_wall = 96.22 tok/s`.
+    - `CPU_SHARE_67` (`auto, PCT=67` — balanced 3-engine): **`p_ms = 3549 ms (-2.5% vs BASE, -11.8% vs PCT=50)`** (`wait_copy = 317.5 ms [-74.6 ms]`, `pf_wall = 737.0 ms`), **`decode = 157.48 tok/s (+4.71%)`**, **`turn_wall = 99.42 tok/s`**, `xids = 0`.
+    - `FULL_NEW_STACK` (`CPU_SHARE=auto, PCT=67, SPEC_LIVE_COST=1, ADAPT_IDLE_SWAPS=256`): **`p_ms = 3549 ms`**, **`wait_copy = 312.6 ms (-79.5 ms)`**, `pf_wall = 729.0 ms`, **`decode = 155.70 tok/s (+3.53%, t1 peak 204.70 tok/s)`**, `turn_wall = 98.67 tok/s`, `xids = 0`.
+
 ---
 
 ## 7. Next-Session Quick-Start Checklist
-1. Check `git status` in `d:\Strata\work\strata-ampere` (uncommitted verified keeps: Rewrite 1 `dense_i8_tc` + `native_mmvq.cu` `Q8_PACKED` fix, Rewrite 3B `STRATA_IDX_FP16`, Rewrite 5 Dynamic Multi-Branch Tree, Option 2 `PAR_DEP_ACTQ` in `pool.hpp/cpp`, Project A `kq_avx2.cpp`, PLE parallel `ngram.cpp`, `k8v4` `prefill.cpp` fix + this playbook). **Do NOT push to GitHub until user approves.**
-2. Production config `/root/Strata-0.1.34/strata-iq3_s.json` currently still has `"STRATA_DENSE_I8_TC": "0"` and does not set `"STRATA_IDX_FP16": "1"` (`PAR_DEP_ACTQ` is default ON in the binary). Enabling `"STRATA_DENSE_I8_TC": "1"` + `"STRATA_IDX_FP16": "1"` unlocks the full **`+5.07%` 175K wall-clock / `-2.15% ms/win`** stack with **0 non-finite**.
-3. Remaining unattempted high-ceiling target: **Rewrite 4** (Union-KV Tensor Core FlashDecoding in `qsa_decode_attn.cu`).
-4. Always validate with: (a) unit test + `check_cuda_spills.py`, (b) 16K/175K deterministic parity (`temp=0`), (c) ≥8-turn 175K High-Thinking Agent A/B on `192.168.10.91`. Never ship a microbench win that regresses end-to-end!
+1. Check `git status` in `d:\Strata\work\strata-ampere` (committed `v1.7.0` at `f0ccf59`; uncommitted verified keeps: `B3` `STRATA_SPEC_LIVE_COST` in `draft_policy.hpp/cpp`, `B4` `STRATA_ADAPT_IDLE_SWAPS` in `generate.cpp`, lockless/unpinned `gather_raw_iq4nl` in `ngram.cpp`, and 3-engine `STRATA_TP2_COLD_PCT` in `prefill.cpp`, plus this playbook). **Do NOT push to GitHub until user approves.**
+2. Production `/root/Strata-0.1.34/strata-iq3_s.json` now runs the full verified stack: `STRATA_DENSE_I8_TC=1`, `STRATA_IDX_FP16=1`, `STRATA_SPEC_LIVE_COST=1`, `STRATA_ADAPT_IDLE_SWAPS=256`, `STRATA_PREFILL_CPU_SHARE=auto`, `STRATA_TP2_COLD_PCT=67` (+ `PAR_DEP_ACTQ` default ON).
+3. Remaining unattempted target: **Rewrite 4** (`qsa_decode_attn.cu` Union-KV Tensor Core FlashDecoding) and investigating why `ple_land()` CPU wall reports `~80–115 ms` (shared `m.copy` DMA / `ngram_rows` vs page table overhead).
+4. Always validate with: (a) unit test + `check_cuda_spills.py`, (b) 16K/175K deterministic parity (`temp=0`), (c) ≥4–8-turn unseen 175K High-Thinking Agent A/B on `192.168.10.91`. Never ship a microbench/short-val win that regresses unseen end-to-end!
