@@ -23484,8 +23484,9 @@ int main(int argc, char** argv) {
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
                     if (!st.idx_peer_owned) {
-                        h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                        h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
+                        const size_t idx_elem = st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float);
+                        h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * idx_elem, h_pool);
+                        h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * idx_elem,
                                                h_pool_full);
                     }
                     // KV streaming: the host copy is the identity layout and holds every cell
