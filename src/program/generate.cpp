@@ -2611,6 +2611,9 @@ std::string draft_costs_key(int argc, char** argv, const std::string& extra, boo
             k += " " + a;
         }
     }
+    if (strata::kernels::loop_adapter().loaded()) {
+        k += "|loopT=" + std::to_string(strata::kernels::loop_adapter().num_passes);
+    }
     if (!extra.empty()) k += "|server " + extra;
     return k;
 }
@@ -8091,6 +8094,46 @@ int main(int argc, char** argv) {
     // 0..K-1's experts and read every later layer's from the files)
     std::vector<std::pair<int32_t, int32_t>> profile_all;
     std::vector<std::pair<int32_t, int32_t>> tp1_profile;
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().num_passes > 1 && !profile.empty()) {
+        const char* env_lpw = std::getenv("STRATA_LOOP_PROF_WEIGHT");
+        const bool loop_prof_w = (env_lpw == nullptr || std::atoi(env_lpw) != 0);
+        if (loop_prof_w) {
+            const auto& la = strata::kernels::loop_adapter();
+            const int T_passes = la.num_passes;
+            const size_t n_prof = profile.size();
+            const size_t top_k = std::min<size_t>(n_prof, 10000);
+            size_t core_before = 0;
+            for (size_t i = 0; i < top_k; ++i) {
+                const int32_t l = profile[i].first;
+                if (l >= la.core_start && l < la.core_end) ++core_before;
+            }
+            struct RankedProf {
+                double score;
+                size_t idx;
+            };
+            std::vector<RankedProf> ranked(n_prof);
+            for (size_t i = 0; i < n_prof; ++i) {
+                const int32_t l = profile[i].first;
+                const bool in_core = (l >= la.core_start && l < la.core_end);
+                ranked[i] = {(in_core ? (double) T_passes : 1.0) / std::pow((double) i + 256.0, 0.85), i};
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const RankedProf& a, const RankedProf& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return a.idx < b.idx;
+            });
+            std::vector<std::pair<int32_t, int32_t>> reordered;
+            reordered.reserve(n_prof);
+            for (const auto& r : ranked) reordered.push_back(profile[r.idx]);
+            profile.swap(reordered);
+            size_t core_after = 0;
+            for (size_t i = 0; i < top_k; ++i) {
+                const int32_t l = profile[i].first;
+                if (l >= la.core_start && l < la.core_end) ++core_after;
+            }
+            std::fprintf(stderr, "strata generate: loop profile weight (T=%d, core [%d,%d)): top-%zu core experts %zu -> %zu (total profiled %zu)\n",
+                         T_passes, la.core_start, la.core_end, top_k, core_before, core_after, n_prof);
+        }
+    }
     if (tp2_on && !profile.empty()) {
         profile_all = profile;
         std::vector<std::pair<int32_t, int32_t>> p0;

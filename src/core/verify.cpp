@@ -1741,7 +1741,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
-    const int side_mixer_mode = loop_adapter().loaded() ? 0 : g_side_mixer();
+    static const bool loop_side_mixer_env = [] {
+        const char* v = std::getenv("STRATA_LOOP_SIDE_MIXER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const int side_mixer_mode = (loop_adapter().loaded() && !loop_side_mixer_env) ? 0 : g_side_mixer();
     const bool side_mixer = side_mixer_mode >= 1;
     const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
@@ -2298,6 +2302,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
                 const bool has_qsa_o_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kQsaO);
+                const bool qsa_sidem = sidem && !has_qsa_l;
+                const bool qsa_side_proj = side_proj && !has_qsa_l;
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -2470,7 +2476,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = qsa_side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
@@ -2510,7 +2516,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     return true;
                 };
-                if (sidem && own_idx) {
+                if (qsa_sidem && own_idx) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     idx_key(side_);
                     idx_snap(side_);
@@ -2523,7 +2529,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
-                if (side_proj) {   // the queries beside the keys and values (fork b063c13)
+                if (qsa_side_proj) {   // the queries beside the keys and values (fork b063c13)
                     if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -2531,7 +2537,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
-                if (!sidem && own_idx) idx_key(cs);
+                if (!qsa_sidem && own_idx) idx_key(cs);
                 stamp(l, 7, grp);
                 if (wk->native_type == wv->native_type &&
                     (!g_mmvq_il() || !strata::kernels::native_mmvq_il_supported(wk->native_type, n, (int) (NKV * HD))) &&
@@ -2558,7 +2564,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
-                if (!sidem && own_idx) idx_snap(cs);
+                if (!qsa_sidem && own_idx) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -2606,13 +2612,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
-                if (!sidem && own_idx && tree_fork_rec_ == 0) idx_append(cs);
+                if (!qsa_sidem && own_idx && tree_fork_rec_ == 0) idx_append(cs);
                 stamp(l, 9, grp);
                 if (qbr) {
                     if (own_idx) join(1);   // the indexer query, for the block scores
                 } else {
-                    if (!side_proj && !q_chain(cs)) return false;
-                    if (!sidem && own_idx) idx_query(cs);
+                    if (!qsa_side_proj && !q_chain(cs)) return false;
+                    if (!qsa_sidem && own_idx) idx_query(cs);
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
@@ -2697,7 +2703,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else {
                 if (own_idx) {
-                    if (!sidem) {
+                    if (!qsa_sidem) {
                         idx_select(cs);
                         if (p2p_qsa_idx)
                             tp_->p2p_push_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
@@ -2710,7 +2716,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     tp_->p2p_recv_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
                                               n * (int) cap_, qsa_sig, qsa_last_grp, tp_rank_, cs);
                 }
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (qsa_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
@@ -3045,8 +3051,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
         return e && e[0] == '1';
     }();
-    const bool fuse_head_gr = !loop_on && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+    const bool loop_blocks_head_gr =
+        loop_on && (loop_plan.empty() || loop_plan.back().layer != g.n_layers - 1 ||
+                    loop_plan.back().materialize_after);
+    const bool fuse_head_gr = !loop_blocks_head_gr && fuse_head_gr_env && (le_ == g.n_layers) &&
+                              (head_ != nullptr && head_->loaded()) && !cvec().covers(g.n_layers - 1);
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
         const int64_t l = stp.layer;
