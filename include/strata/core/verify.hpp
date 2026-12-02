@@ -187,7 +187,8 @@ public:
     bool can_in_graph_hist(int hist_len) const {
         return tp_head_sharded_ && h_igs_ != nullptr && tp2_samp_scratch_ != nullptr && tp2_head_out_ != nullptr &&
                head_sampling_ && hist_len > 0 && hist_len <= strata::kernels::kTpHeadMaxHistLen &&
-               sampling_.logit_bias == nullptr && !spec_measure_ && spec_nq_ == 0;
+               sampling_.logit_bias == nullptr && !spec_measure_ &&
+               (spec_nq_ == 0 || (!sampling_.greedy && sampling_.temperature > 0.0f));
     }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
     /// window's first `n_q` drafts against the drafter's distributions `q` (host memory, n_q rows of kSpecQStride

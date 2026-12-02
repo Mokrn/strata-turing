@@ -1045,6 +1045,597 @@ __global__ void __launch_bounds__(HD) decode_attn_merge_kernel(const float* __re
     attn[((size_t) qi * n_head + h) * HD + d] = L > 0.0f ? o * (1.0f / L) : 0.0f;
 }
 
+#if !defined(__HIPCC__)
+// ---- Wave 2C: 100% lossless Union-KV Multi-Token QSA Decode Attention (T = 2..12, sm_80+, int8 KV) ----
+// Speculative verify tokens share >92-97% of their selected 4-cell KV blocks.
+// Stage A (`decode_attn_union_prep_kernel`):
+//   - block 0 deduplicates all n_q queries' cell IDs into unique 4-cell blocks (u_blk[U], u_mask_lo[U], u_mask_hi[U])
+//     using a shared-memory open-addressed hash table (zero global atomics; exact per-cell 12-bit query mask).
+//   - blocks 1..n_q*n_kv_heads pre-compute qmax/qup/qdown and pack FP16 hi+lo Q fragments ONCE per (qi, kvh).
+// Stage B (`decode_attn_i8_union_split_kernel`):
+//   - grid (n_q_groups, n_kv_heads, nsp), up to kUnionQTile queries per block, loads each unique KV block ONCE via
+//     double-buffered cp.async, transposes V in-place once per chunk for 0-conflict 32-bit vectorized VT loads,
+//     masks online softmax by each cell's exact query bitmask, and writes identical partials for decode_attn_merge_kernel.
+constexpr int kUnionMaxQ = 12;
+constexpr int kUnionQTile = (G <= 12) ? 4 : 3;
+constexpr int kUnionHtBits = 13;
+constexpr int kUnionHtSize = 1 << kUnionHtBits;   // 8192 slots (> 12 * 514 = 6168 worst-case QSA blocks)
+constexpr int kUnionHtMask = kUnionHtSize - 1;
+constexpr int kUnionBlkPerCh = CH2 / 4;           // 8 unique 4-cell blocks = 32 cells per chunk
+constexpr int kUnionAccStride = HD + 8;           // 264 floats (32-byte aligned rows, 0-conflict float2 LDS/STS)
+
+struct UnionPrepSmem {
+    int          key[kUnionHtSize];       // 32,768 B: blk_id (cell >> 2), -1 = empty
+    unsigned int mask_lo[kUnionHtSize];   // 32,768 B: bits [0..15] subcell 0 qmask, [16..31] subcell 1 qmask
+    unsigned int mask_hi[kUnionHtSize];   // 32,768 B: bits [0..15] subcell 2 qmask, [16..31] subcell 3 qmask
+    unsigned int count;                   //      4 B: compacted unique block count
+    unsigned int overflow;                //      4 B: nonzero if hash table or output buffer overflowed
+};
+static_assert(sizeof(UnionPrepSmem) <= 101376, "UnionPrepSmem must fit sm_86 99 KB opt-in dynamic shared memory");
+
+struct SmemUnion {
+    int8_t   kv[2][4][2][CH2][64];                  // 32,768 B: stage, warp, K/V (V transposed in-place to VT), cell, 64 dims
+    float    sc[2][4][2][CH2];                      //  2,048 B: stage, warp, K/V scale
+    float    part[4][16][CH2 + 1];                  //  8,448 B: Q.K partials (part[0] reused as P after softmax)
+    float    acc[kUnionQTile][G][kUnionAccStride];  // 50,688 B (G=12, QTile=4) or 50,688 B (G=16, QTile=3)
+    float    mrow[kUnionQTile][16];                 //    256 B: per-(q_local, head) running max
+    float    lsum[kUnionQTile][16];                 //    256 B: per-(q_local, head) running sum
+    float    alpha[16];                             //     64 B: rescale factor for active query
+    uint16_t qmask[2][CH2];                         //    128 B: per-cell active query bitmask
+    uint16_t chunk_any_mask[2];                     //      4 B: OR of qmask[st][0..31]
+};
+static_assert(sizeof(SmemUnion) <= 101376, "SmemUnion must fit sm_86 99 KB opt-in dynamic shared memory");
+
+__device__ __forceinline__ int union_ht_hash(int blk) {
+    unsigned int h = (unsigned int) blk;
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (int) (h & (unsigned int) kUnionHtMask);
+}
+
+__device__ __forceinline__ void union_ht_insert(UnionPrepSmem& S, int blk, unsigned int m_lo, unsigned int m_hi) {
+    int slot = union_ht_hash(blk);
+    volatile int* vkey = S.key;
+    for (int probe = 0; probe < kUnionHtSize; ++probe) {
+        int cur = vkey[slot];
+        if (cur == blk) {
+            if (m_lo) atomicOr(&S.mask_lo[slot], m_lo);
+            if (m_hi) atomicOr(&S.mask_hi[slot], m_hi);
+            return;
+        }
+        if (cur == -1) {
+            int prev = atomicCAS(&S.key[slot], -1, blk);
+            if (prev == -1 || prev == blk) {
+                if (m_lo) atomicOr(&S.mask_lo[slot], m_lo);
+                if (m_hi) atomicOr(&S.mask_hi[slot], m_hi);
+                return;
+            }
+        }
+        slot = (slot + 1) & kUnionHtMask;
+    }
+    atomicExch(&S.overflow, 1u);
+}
+
+__global__ void __launch_bounds__(256, 1) decode_attn_union_prep_kernel(
+    const float* __restrict__ q,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ steps,
+    int n_q,
+    int n_kv_heads,
+    int cap,
+    float scale_log2,
+    int max_u_blks,
+    uint2* __restrict__ q_packed,
+    float* __restrict__ qdown_out,
+    int32_t* __restrict__ u_meta,
+    int32_t* __restrict__ u_blk,
+    uint32_t* __restrict__ u_mask_lo,
+    uint32_t* __restrict__ u_mask_hi) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+
+    if (blockIdx.x == 0) {
+        UnionPrepSmem& S = *reinterpret_cast<UnionPrepSmem*>(smem_raw);
+        for (int i = t; i < kUnionHtSize; i += 256) {
+            S.key[i] = -1;
+            S.mask_lo[i] = 0u;
+            S.mask_hi[i] = 0u;
+        }
+        if (t == 0) { S.count = 0u; S.overflow = 0u; }
+        __syncthreads();
+
+        for (int qi = 0; qi < n_q; ++qi) {
+            const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+            const int32_t* qids = ids + (size_t) qi * cap;
+            const unsigned int qbit = 1u << qi;
+            const int n4 = n >> 2;
+            for (int g = t; g < n4; g += 256) {
+                const int base = g << 2;
+                const int32_t c0 = __ldg(qids + base + 0);
+                const int32_t c1 = __ldg(qids + base + 1);
+                const int32_t c2 = __ldg(qids + base + 2);
+                const int32_t c3 = __ldg(qids + base + 3);
+                if (c0 >= 0 && (c0 & 3) == 0 && c1 == c0 + 1 && c2 == c0 + 2 && c3 == c0 + 3) {
+                    const unsigned int m = qbit | (qbit << 16);
+                    union_ht_insert(S, (int) (c0 >> 2), m, m);
+                } else {
+                    const int32_t cs[4] = {c0, c1, c2, c3};
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int32_t c = cs[k];
+                        if (c >= 0) {
+                            const int sub = c & 3;
+                            const unsigned int m_lo = (sub < 2) ? (qbit << (sub * 16)) : 0u;
+                            const unsigned int m_hi = (sub >= 2) ? (qbit << ((sub - 2) * 16)) : 0u;
+                            union_ht_insert(S, (int) (c >> 2), m_lo, m_hi);
+                        }
+                    }
+                }
+            }
+            if (t < (n & 3)) {
+                const int32_t c = __ldg(qids + (n4 << 2) + t);
+                if (c >= 0) {
+                    const int sub = c & 3;
+                    const unsigned int m_lo = (sub < 2) ? (qbit << (sub * 16)) : 0u;
+                    const unsigned int m_hi = (sub >= 2) ? (qbit << ((sub - 2) * 16)) : 0u;
+                    union_ht_insert(S, (int) (c >> 2), m_lo, m_hi);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Compact occupied slots into global scratch (zero global atomics; warp ballot + smem atomicAdd)
+        for (int base = warp * 32; base < kUnionHtSize; base += 256) {
+            const int slot = base + lane;
+            const int blk = S.key[slot];
+            const bool valid = (blk >= 0);
+            const unsigned int ballot = __ballot_sync(0xffffffffu, valid);
+            const int cnt = __popc(ballot);
+            if (cnt > 0) {
+                unsigned int dst_base = 0u;
+                if (lane == 0) dst_base = atomicAdd(&S.count, (unsigned int) cnt);
+                dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+                if (valid) {
+                    const int pos = (int) dst_base + __popc(ballot & ((1u << lane) - 1u));
+                    if (pos < max_u_blks) {
+                        u_blk[pos] = (int32_t) blk;
+                        u_mask_lo[pos] = (uint32_t) S.mask_lo[slot];
+                        u_mask_hi[pos] = (uint32_t) S.mask_hi[slot];
+                    } else {
+                        atomicExch(&S.overflow, 1u);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            const unsigned int u = S.count;
+            u_meta[0] = (int32_t) (u <= (unsigned int) max_u_blks ? u : (unsigned int) max_u_blks);
+            u_meta[1] = (int32_t) S.overflow;
+        }
+        return;
+    }
+
+    // Blocks 1..n_q*n_kv_heads: compute qmax/qup/qdown and pre-pack FP16 hi+lo Q fragments ONCE per (qi, kvh)
+    const int qk = (int) blockIdx.x - 1;
+    const int qi = qk / n_kv_heads;
+    const int kvh = qk % n_kv_heads;
+    const int n_head = n_kv_heads * G;
+    const float2* q2 = reinterpret_cast<const float2*>(q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD);
+    uint2* qp = q_packed + (size_t) qk * G * (HD / 2);
+    constexpr int kTotalPairs = G * (HD / 2);
+    constexpr int kMaxIters = (kTotalPairs + 255) / 256;
+    float2 vals[kMaxIters];
+    float qm = 0.0f;
+#pragma unroll
+    for (int it = 0; it < kMaxIters; ++it) {
+        const int idx = it * 256 + t;
+        if (idx < kTotalPairs) {
+            const float2 v = __ldg(q2 + idx);
+            vals[it] = v;
+            qm = fmaxf(qm, fmaxf(fabsf(v.x), fabsf(v.y)));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    float* qmax_s = reinterpret_cast<float*>(smem_raw);
+    if (lane == 0) qmax_s[warp] = qm;
+    __syncthreads();
+    if (warp == 0) {
+        qm = (lane < 8) ? qmax_s[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+        if (lane == 0) qmax_s[0] = qm;
+    }
+    __syncthreads();
+    qm = qmax_s[0];
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(scale_log2, qe - 14);
+    if (t == 0) qdown_out[qk] = qdown;
+#pragma unroll
+    for (int it = 0; it < kMaxIters; ++it) {
+        const int idx = it * 256 + t;
+        if (idx < kTotalPairs) {
+            const float x0 = vals[it].x * qup;
+            const float x1 = vals[it].y * qup;
+            const __half2 hi = __floats2half2_rn(x0, x1);
+            const float2 hf = __half22float2(hi);
+            const __half2 lo = __floats2half2_rn(x0 - hf.x, x1 - hf.y);
+            qp[idx] = make_uint2(*reinterpret_cast<const uint32_t*>(&hi),
+                                 *reinterpret_cast<const uint32_t*>(&lo));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS, 1) decode_attn_i8_union_split_kernel(
+    const uint2* __restrict__ q_packed,
+    const float* __restrict__ qdown_buf,
+    QsaAttnPools p,
+    const int32_t* __restrict__ u_meta,
+    const int32_t* __restrict__ u_blk,
+    const uint32_t* __restrict__ u_mask_lo,
+    const uint32_t* __restrict__ u_mask_hi,
+    int n_q,
+    int n_kv_heads,
+    int page_size,
+    float* __restrict__ part) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    SmemUnion& S = *reinterpret_cast<SmemUnion*>(smem_raw);
+    const int q0 = (int) blockIdx.x * kUnionQTile;
+    const int n_qg = min(kUnionQTile, n_q - q0);
+    const int kvh = (int) blockIdx.y;
+    const int sp = (int) blockIdx.z, nsp = (int) gridDim.z;
+    const int n_head = n_kv_heads * G;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int dim0 = warp * 64;
+
+    const int n_unique = __ldg(u_meta);
+    const int n_chunks_all = (n_unique + kUnionBlkPerCh - 1) / kUnionBlkPerCh;
+    const int per = (n_chunks_all + nsp - 1) / nsp;
+    const int ci0 = sp * per;
+    const int ci1 = min(n_chunks_all, ci0 + per);
+
+    if (ci0 >= ci1) {   // empty split: m = -inf, l = 0, acc = 0 for every query in this group
+        for (int ql = 0; ql < n_qg; ++ql) {
+            const int qi = q0 + ql;
+            float* pacc = part + (size_t) (qi * nsp + sp) * n_head * (HD + 2) + (size_t) kvh * G * HD;
+            float* pml = part + (size_t) (qi * nsp + sp) * n_head * (HD + 2) + (size_t) n_head * HD + (size_t) kvh * G * 2;
+            for (int i = t; i < G * HD; i += THREADS) pacc[i] = 0.0f;
+            if (t < G) { pml[2 * t] = -INFINITY; pml[2 * t + 1] = 0.0f; }
+        }
+        return;
+    }
+
+    for (int i = t; i < n_qg * 16; i += THREADS) {
+        const int ql = i >> 4, h = i & 15;
+        S.mrow[ql][h] = -INFINITY;
+        S.lsum[ql][h] = 0.0f;
+    }
+    const uint16_t grp_qmask = (uint16_t) (((1u << n_qg) - 1u) << q0);
+
+    auto load_chunk_meta = [&](int ci, long long& row_out, uint16_t& qm_out, uint16_t& any_out) {
+        const int b_idx = ci * kUnionBlkPerCh + (lane >> 2);
+        const int sub = lane & 3;
+        long long r = -1;
+        uint16_t active_m = 0;
+        if (b_idx < n_unique) {
+            const uint32_t mword = (sub < 2) ? __ldg(u_mask_lo + b_idx) : __ldg(u_mask_hi + b_idx);
+            const uint16_t cell_m = (uint16_t) ((mword >> ((sub & 1) * 16)) & 0xffffu);
+            active_m = cell_m & grp_qmask;
+            if (active_m != 0) {
+                const int blk = __ldg(u_blk + b_idx);
+                if (page_size == 4) {
+                    const long long page = (long long) __ldg(p.page_table + blk);
+                    r = (page * n_kv_heads + kvh) * 4 + sub;
+                } else {
+                    const int cell = (blk << 2) + sub;
+                    const long long page = (long long) __ldg(p.page_table + cell / page_size);
+                    r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+            }
+        }
+        uint32_t any_m = (uint32_t) active_m;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) any_m |= __shfl_xor_sync(0xffffffffu, any_m, o);
+        row_out = r;
+        qm_out = active_m;
+        any_out = (uint16_t) any_m;
+    };
+
+    auto issue = [&](long long r, int st, float& ksr, float& vsr) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+            const long long rr = __shfl_sync(0xffffffffu, r, cell);
+            const bool ok = rr >= 0;
+            const size_t off = ok ? (size_t) rr * HD + dim0 + pc * 16 : 0;
+            cp_async16(&S.kv[st][warp][0][0][0] + swz(cell, pc * 16), p.k_q + off, ok);
+            cp_async16(&S.kv[st][warp][1][0][0] + swz(cell, pc * 16), p.v_q + off, ok);
+        }
+        ksr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        vsr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+    };
+
+    long long r_cur = -1, r_next = -1;
+    uint16_t qm_cur = 0, qm_next = 0, any_cur = 0, any_next = 0;
+    float ksn = 0.0f, vsn = 0.0f;
+    load_chunk_meta(ci0, r_cur, qm_cur, any_cur);
+    issue(r_cur, 0, ksn, vsn);
+    cp_async_commit();
+    S.sc[0][warp][0][lane] = ksn;
+    S.sc[0][warp][1][lane] = vsn;
+    if (warp == 0) {
+        S.qmask[0][lane] = qm_cur;
+        if (lane == 0) S.chunk_any_mask[0] = any_cur;
+    }
+    if (ci0 + 1 < ci1) load_chunk_meta(ci0 + 1, r_next, qm_next, any_next);
+    __syncthreads();
+
+    uint8_t acc_init_mask = 0;
+
+    for (int ci = ci0; ci < ci1; ++ci) {
+        const int st = (ci - ci0) & 1, nst = st ^ 1;
+        const bool more = (ci + 1) < ci1;
+        if (more) {
+            issue(r_next, nst, ksn, vsn);
+            S.sc[nst][warp][0][lane] = ksn;
+            S.sc[nst][warp][1][lane] = vsn;
+            if (warp == 0) {
+                S.qmask[nst][lane] = qm_next;
+                if (lane == 0) S.chunk_any_mask[nst] = any_next;
+            }
+        }
+        cp_async_commit();
+        if (ci + 2 < ci1) load_chunk_meta(ci + 2, r_next, qm_next, any_next);
+        cp_async_wait1();
+        __syncwarp();
+
+        const uint16_t any_mask = S.chunk_any_mask[st];
+        if (any_mask == 0) {
+            if (more) __syncthreads();
+            continue;
+        }
+
+        const int8_t* K = &S.kv[st][warp][0][0][0];
+        int8_t* V_raw = &S.kv[st][warp][1][0][0];
+        // In-place 4x4 byte transpose of V[32][64] -> VT[64][8] (uint32_t) once per chunk for all queries in group.
+        // Each word packs {V[cA, d], V[cA+1, d], V[cB, d], V[cB+1, d]} for 0-conflict 32-bit LDS.32 in P.V.
+        {
+            const int ks_t = (lane >> 4) & 1;
+            const int dq_t = lane & 15;
+            uint32_t col[4][4];
+#pragma unroll
+            for (int p_t = 0; p_t < 4; ++p_t) {
+                const int cA = ks_t * 16 + 2 * p_t;
+                const int cB = cA + 8;
+                const uint32_t r0 = *reinterpret_cast<const uint32_t*>(V_raw + swz(cA,     4 * dq_t));
+                const uint32_t r1 = *reinterpret_cast<const uint32_t*>(V_raw + swz(cA + 1, 4 * dq_t));
+                const uint32_t r2 = *reinterpret_cast<const uint32_t*>(V_raw + swz(cB,     4 * dq_t));
+                const uint32_t r3 = *reinterpret_cast<const uint32_t*>(V_raw + swz(cB + 1, 4 * dq_t));
+                const uint32_t t0 = __byte_perm(r0, r1, 0x5140);
+                const uint32_t t1 = __byte_perm(r2, r3, 0x5140);
+                const uint32_t t2 = __byte_perm(r0, r1, 0x7362);
+                const uint32_t t3 = __byte_perm(r2, r3, 0x7362);
+                col[p_t][0] = __byte_perm(t0, t1, 0x5410);
+                col[p_t][1] = __byte_perm(t0, t1, 0x7632);
+                col[p_t][2] = __byte_perm(t2, t3, 0x5410);
+                col[p_t][3] = __byte_perm(t2, t3, 0x7632);
+            }
+            __syncwarp();
+            uint32_t* VT = reinterpret_cast<uint32_t*>(V_raw);
+#pragma unroll
+            for (int p_t = 0; p_t < 4; ++p_t) {
+#pragma unroll
+                for (int dd = 0; dd < 4; ++dd) {
+                    const int d = dq_t * 4 + dd;
+                    VT[d * 8 + ((ks_t * 4 + p_t) ^ (d & 4))] = col[p_t][dd];
+                }
+            }
+            __syncwarp();
+        }
+        const uint32_t* VT = reinterpret_cast<const uint32_t*>(V_raw);
+
+        float vmax = S.sc[st][warp][1][lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+        const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
+        const float vdown = vmax * (1.0f / 16384.0f);
+
+        for (int ql = 0; ql < n_qg; ++ql) {
+            const int qi = q0 + ql;
+            const uint16_t qbit = (uint16_t) (1u << qi);
+            if ((any_mask & qbit) == 0) continue;
+
+            // 1) Q.K over this warp's 64 dims using pre-packed FP16 hi/lo Q
+            {
+                const uint2* qp = q_packed + ((size_t) qi * n_kv_heads + kvh) * G * (HD / 2);
+                uint32_t qh[4][4], ql_f[4][4];
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int row = gid + (r & 1) * 8;
+                        const int col2 = (dim0 + kk * 16 + 2 * tig + (r >> 1) * 8) >> 1;
+                        uint2 v = make_uint2(0u, 0u);
+                        if (row < G) v = __ldg(qp + (size_t) row * (HD / 2) + col2);
+                        qh[kk][r] = v.x;
+                        ql_f[kk][r] = v.y;
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < CH2 / 8; ++nt) {
+                    float tg[4] = {0.f, 0.f, 0.f, 0.f};
+                    const int cell = nt * 8 + gid;
+#pragma unroll
+                    for (int kk = 0; kk < 4; ++kk) {
+                        uint32_t b[2];
+                        b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig)));
+                        b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig + 8)));
+                        mma16816(tg, qh[kk], b);
+                        mma16816(tg, ql_f[kk], b);
+                    }
+                    const int c = nt * 8 + 2 * tig;
+                    const float s0 = S.sc[st][warp][0][c], s1 = S.sc[st][warp][0][c + 1];
+                    S.part[warp][gid][c] = tg[0] * s0;
+                    S.part[warp][gid][c + 1] = tg[1] * s1;
+                    S.part[warp][gid + 8][c] = tg[2] * s0;
+                    S.part[warp][gid + 8][c + 1] = tg[3] * s1;
+                }
+            }
+            __syncthreads();
+
+            // 2) Masked online softmax (exact per-query selection; S.part[0] reused as P)
+            {
+                const float qdown = __ldg(qdown_buf + (size_t) qi * n_kv_heads + kvh);
+                const int r = t >> 3, sub = t & 7;
+                float x[4], mx = -INFINITY;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub * 4 + j;
+                    const bool ok = (S.qmask[st][c] & qbit) != 0;
+                    x[j] = ok ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
+                              : -INFINITY;
+                    mx = fmaxf(mx, x[j]);
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                const float m_old = S.mrow[ql][r];
+                const float m_new = fmaxf(m_old, mx);
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float e = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - m_new);
+                    S.part[0][r][sub * 4 + j] = e;
+                    sum += e;
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                __syncwarp();
+                if (sub == 0) {
+                    const float a = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[ql][r] = fmaf(S.lsum[ql][r], a, sum);
+                    S.mrow[ql][r] = m_new;
+                }
+            }
+            __syncthreads();
+
+            // 3) P.V using 0-conflict 32-bit VT loads + S.acc[ql] update
+            {
+                float tmp[8][4];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) tmp[j][0] = tmp[j][1] = tmp[j][2] = tmp[j][3] = 0.0f;
+#pragma unroll
+                for (int ks = 0; ks < CH2 / 16; ++ks) {
+                    const int cA = ks * 16 + 2 * tig, cB = cA + 8;
+                    const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
+                                w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
+                    const float p00 = S.part[0][gid][cA] * w0,     p01 = S.part[0][gid][cA + 1] * w1;
+                    const float p10 = S.part[0][gid + 8][cA] * w0, p11 = S.part[0][gid + 8][cA + 1] * w1;
+                    const float p02 = S.part[0][gid][cB] * w2,     p03 = S.part[0][gid][cB + 1] * w3;
+                    const float p12 = S.part[0][gid + 8][cB] * w2, p13 = S.part[0][gid + 8][cB + 1] * w3;
+                    uint32_t ah[4], al[4];
+                    ah[0] = pack_h2(p00, p01);
+                    ah[1] = pack_h2(p10, p11);
+                    ah[2] = pack_h2(p02, p03);
+                    ah[3] = pack_h2(p12, p13);
+                    {
+                        const __half2* h = reinterpret_cast<const __half2*>(ah);
+                        float2 f;
+                        f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
+                        f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
+                        f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
+                        f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int d = j * 8 + gid;
+                        const uint32_t vpack = VT[d * 8 + ((ks * 4 + tig) ^ (d & 4))];
+                        uint32_t b[2];
+                        b[0] = i8x2_to_h2(vpack);
+                        b[1] = i8x2_to_h2(vpack >> 16);
+                        mma16816(tmp[j], ah, b);
+                        mma16816(tmp[j], al, b);
+                    }
+                }
+                const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+                const bool first = (acc_init_mask & (1u << ql)) == 0;
+                float* acc_row0 = (gid < G) ? &S.acc[ql][gid][0] : nullptr;
+                float* acc_row1 = (gid + 8 < G) ? &S.acc[ql][gid + 8][0] : nullptr;
+                if (first) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int d = dim0 + j * 8 + 2 * tig;
+                        if (acc_row0)
+                            *reinterpret_cast<float2*>(acc_row0 + d) = make_float2(tmp[j][0] * vdown, tmp[j][1] * vdown);
+                        if (acc_row1)
+                            *reinterpret_cast<float2*>(acc_row1 + d) = make_float2(tmp[j][2] * vdown, tmp[j][3] * vdown);
+                    }
+                    acc_init_mask |= (uint8_t) (1u << ql);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int d = dim0 + j * 8 + 2 * tig;
+                        if (acc_row0) {
+                            const float2 prev0 = *reinterpret_cast<const float2*>(acc_row0 + d);
+                            *reinterpret_cast<float2*>(acc_row0 + d) = make_float2(
+                                fmaf(prev0.x, a0, tmp[j][0] * vdown),
+                                fmaf(prev0.y, a0, tmp[j][1] * vdown));
+                        }
+                        if (acc_row1) {
+                            const float2 prev1 = *reinterpret_cast<const float2*>(acc_row1 + d);
+                            *reinterpret_cast<float2*>(acc_row1 + d) = make_float2(
+                                fmaf(prev1.x, a1, tmp[j][2] * vdown),
+                                fmaf(prev1.y, a1, tmp[j][3] * vdown));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Write each query's unnormalized partials and (m, l) in the exact layout expected by decode_attn_merge_kernel
+    for (int ql = 0; ql < n_qg; ++ql) {
+        const int qi = q0 + ql;
+        float* pacc = part + (size_t) (qi * nsp + sp) * n_head * (HD + 2) + (size_t) kvh * G * HD;
+        float* pml = part + (size_t) (qi * nsp + sp) * n_head * (HD + 2) + (size_t) n_head * HD + (size_t) kvh * G * 2;
+        const bool active = (acc_init_mask & (1u << ql)) != 0;
+        if (active) {
+            const float* acc_row0 = (gid < G) ? &S.acc[ql][gid][0] : nullptr;
+            const float* acc_row1 = (gid + 8 < G) ? &S.acc[ql][gid + 8][0] : nullptr;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = dim0 + j * 8 + 2 * tig;
+                if (acc_row0)
+                    *reinterpret_cast<float2*>(pacc + (size_t) gid * HD + d) =
+                        *reinterpret_cast<const float2*>(acc_row0 + d);
+                if (acc_row1)
+                    *reinterpret_cast<float2*>(pacc + (size_t) (gid + 8) * HD + d) =
+                        *reinterpret_cast<const float2*>(acc_row1 + d);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = dim0 + j * 8 + 2 * tig;
+                if (gid < G)
+                    *reinterpret_cast<float2*>(pacc + (size_t) gid * HD + d) = make_float2(0.0f, 0.0f);
+                if (gid + 8 < G)
+                    *reinterpret_cast<float2*>(pacc + (size_t) (gid + 8) * HD + d) = make_float2(0.0f, 0.0f);
+            }
+        }
+        if (t < G) {
+            pml[2 * t] = S.mrow[ql][t];
+            pml[2 * t + 1] = S.lsum[ql][t];
+        }
+    }
+}
+#endif   // !defined(__HIPCC__)
+
 
 
 bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -2402,6 +2993,83 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
         cc[dev] = 10 * major + minor;
     }
     if (cc[dev] < 80) return false;
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    cudaStream_t st = (cudaStream_t) stream;
+
+    // Wave 2C: 100% lossless Union-KV multi-token decode attention (T = 2..12).
+    // Opt-in only (default 0 on sm_86: 94.6 KB smem shrinks L1 cache and adds prep-kernel barrier);
+    // set STRATA_QSA_UNION_KV=1 to enable for n_q in [2..12], any n_head_kv >= 1, hd == 256.
+    static const int union_kv_env = [] {
+        const char* v = std::getenv("STRATA_QSA_UNION_KV");
+        if (v == nullptr || v[0] == '\0') return 0;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    const bool union_eligible =
+        (union_kv_env > 0) &&
+        n_q >= 2 && n_q <= kUnionMaxQ &&
+        s.head_dim == HD &&
+        (n_q * ((cap + 3) / 4 + 1) <= kUnionHtSize);
+    if (union_eligible && scratch != nullptr) {
+        static int union_attr[64] = {};   // 0 untested, 1 ok, -1 unsupported
+        const int prep_bytes = (int) sizeof(UnionPrepSmem);
+        const int union_bytes = (int) sizeof(SmemUnion);
+        if (union_attr[dev] == 0) {
+            if (cudaFuncSetAttribute(decode_attn_union_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, prep_bytes) == cudaSuccess &&
+                cudaFuncSetAttribute(decode_attn_i8_union_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, union_bytes) == cudaSuccess) {
+                union_attr[dev] = 1;
+            } else {
+                cudaGetLastError();
+                union_attr[dev] = -1;
+            }
+        }
+        if (union_attr[dev] == 1) {
+            const int64_t n_q_groups = (n_q + kUnionQTile - 1) / kUnionQTile;
+            const int64_t max_u_blks = std::min<int64_t>(kUnionHtSize, ((n_q * cap + 3) & ~3));
+            const uint64_t qpack_floats = (uint64_t) n_q * (uint64_t) s.n_head * (uint64_t) HD;
+            const uint64_t qdown_floats = (uint64_t) ((n_q * s.n_head_kv + 3) & ~3);
+            const uint64_t union_floats = 4ull + 3ull * (uint64_t) max_u_blks;
+            const uint64_t aux_floats = qpack_floats + qdown_floats + union_floats + 8ull;
+            const uint64_t per_split_floats = (uint64_t) n_q * (uint64_t) s.n_head * (uint64_t) (HD + 2);
+            if (scratch_floats > aux_floats && per_split_floats > 0) {
+                const int64_t max_nsp_scratch = (int64_t) ((scratch_floats - aux_floats) / per_split_floats);
+                const int64_t max_u_chunks = (max_u_blks + kUnionBlkPerCh - 1) / kUnionBlkPerCh;
+                // SmemUnion (~92 KB) runs 1 block/SM: size splits to fit 1 wave on sms[dev] without tail-wave spill.
+                const int64_t wave_nsp = std::max<int64_t>(1, (int64_t) sms[dev] / (n_q_groups * s.n_head_kv));
+                const int64_t nsp_u = std::min<int64_t>({wave_nsp, max_nsp_scratch, max_u_chunks});
+                if (nsp_u >= 1) {
+                    uint64_t off = (uint64_t) nsp_u * per_split_floats;
+                    if ((reinterpret_cast<uintptr_t>(scratch + off) & 7u) != 0u) off += 1ull;
+                    uint2* q_packed = reinterpret_cast<uint2*>(scratch + off);
+                    off += qpack_floats;
+                    float* qdown_buf = scratch + off;
+                    off += qdown_floats;
+                    int32_t* u_meta = reinterpret_cast<int32_t*>(scratch + off);
+                    off += 4ull;
+                    int32_t* u_blk = reinterpret_cast<int32_t*>(scratch + off);
+                    off += (uint64_t) max_u_blks;
+                    uint32_t* u_mask_lo = reinterpret_cast<uint32_t*>(scratch + off);
+                    off += (uint64_t) max_u_blks;
+                    uint32_t* u_mask_hi = reinterpret_cast<uint32_t*>(scratch + off);
+                    decode_attn_union_prep_kernel<<<dim3((unsigned) (1 + n_q * s.n_head_kv)), 256, prep_bytes, st>>>(
+                        q, ids, steps, (int) n_q, (int) s.n_head_kv, (int) cap, scale_log2, (int) max_u_blks,
+                        q_packed, qdown_buf, u_meta, u_blk, u_mask_lo, u_mask_hi);
+                    decode_attn_i8_union_split_kernel<<<dim3((unsigned) n_q_groups, (unsigned) s.n_head_kv, (unsigned) nsp_u),
+                                                        THREADS, union_bytes, st>>>(
+                        q_packed, qdown_buf, pools, u_meta, u_blk, u_mask_lo, u_mask_hi,
+                        (int) n_q, (int) s.n_head_kv, (int) s.page_size, scratch);
+                    decode_attn_merge_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head), HD, 0, st>>>(
+                        scratch, (int) s.n_head, (int) nsp_u, attn);
+                    const cudaError_t e = cudaGetLastError();
+                    if (e != cudaSuccess) {
+                        std::fprintf(stderr, "qsa_decode_attn_split (union): %s\n", cudaGetErrorString(e));
+                        std::exit(1);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
     static bool attr[64] = {};
     const int bytes = (int) sizeof(Smem2);
     if (!attr[dev]) {
@@ -2416,8 +3084,6 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     int64_t nsp = (2 * (int64_t) sms[dev] + n_q * s.n_head_kv - 1) / (n_q * s.n_head_kv);
     nsp = std::max<int64_t>(1, std::min<int64_t>({nsp, 20, chunks_cap}));
     if ((uint64_t) (n_q * nsp * s.n_head * (HD + 2)) > scratch_floats) return false;   // the caller's scratch
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    cudaStream_t st = (cudaStream_t) stream;
     decode_attn_i8_split_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
     decode_attn_merge_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head), HD, 0, st>>>(scratch, (int) s.n_head, (int) nsp, attn);

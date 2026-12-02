@@ -449,7 +449,17 @@ inline bool share_keeps_own_kernels(int64_t rows_cpu) {
 #if defined(STRATA_PF_OWN_ONLY)
     constexpr bool own_only = true;
 #else
-    constexpr bool own_only = false;
+    static const bool own_only = [] {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        int dev = 0, mj = 0, mn = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+            return mj == 8 && mn == 6;
+        (void) cudaGetLastError();
+#endif
+        return false;
+    }();
 #endif
     return strata::prefill::share_layer_keeps_own_kernels(own_only, env, rows_cpu);
 }
@@ -728,6 +738,30 @@ inline int tp2_cold_pct0() {
         return std::clamp(std::atoi(e), 50, 90);
     }();
     return v;
+}
+// Wave 1B: resident-first staged walk + full m.ring lookahead (default 1, =0 disables)
+inline bool pf_res_first_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_RES_FIRST");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+// Wave 1B: zero-comm cnt-sorted 3-engine TP2+CPU partition (default 1 when cpu_share_on() && TP2, =0 disables)
+inline bool tp2_cnt_split_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_TP2_CNT_SPLIT");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+// Wave 1B: single-rank TP2 PLE gather on Rank 0 + tiny host memcpy to Rank 1 (default 1 when TP2, =0 disables)
+inline bool tp2_ple_once_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_TP2_PLE_ONCE");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
 }
 // On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
 // one stage at a time takes it for a chunk, the other reads its chunk with the GPU alone.
@@ -1712,6 +1746,21 @@ struct Prefill::Impl {
     uint8_t* tp_own_dev = nullptr;
     std::vector<uint8_t> tp_own_host;
     PinnedUpload tp_own_up;
+    // Wave 1B: frozen per-chunk parameters for deterministic zero-comm TP2+CPU partitioning (STRATA_TP2_CNT_SPLIT)
+    int64_t tp2_base_i = 0;
+    int tp2_warm_rem = 0;
+    double tp2_base_frac = 0.0;
+    // Wave 1B: single-rank TP2 PLE gather handshake (STRATA_TP2_PLE_ONCE); owned by Rank 0, read by Rank 1 via tp_peer
+    struct Tp2PleSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        int64_t ready_c0[2] = {-1, -1};
+        bool ready_ok[2] = {false, false};
+        bool ready_compact[2] = {false, false};
+        size_t ready_bytes[2] = {0, 0};
+        int64_t done_c0[2] = {-1, -1};
+        bool aborted = false;
+    } tp2_ple;
     // layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): a super-chunk's state between a layer's attention halves
     // and its experts - device buffers per prompt (lm_prepare / lm_release), pinned host buffers kept
     struct LmBufs {
@@ -4246,8 +4295,49 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
+    // Wave 1B: STRATA_TP2_PLE_ONCE — in TP2, gather raw IQ4_NL (or FP32) PLE rows once on Rank 0 and copy the tiny
+    // host buffer to Rank 1 instead of both ranks scanning the 26.8 GB PLE table simultaneously.
+    const bool tp2_ple_once = tp2_ple_once_enabled() && ple_on && m.tp != nullptr && m.tp_peer != nullptr &&
+                              m.tp_peer->impl_ != nullptr &&
+                              m.ple_emb_host[0] != nullptr && m.ple_emb_host[1] != nullptr &&
+                              m.tp_peer->impl_->ple_emb_host[0] != nullptr && m.tp_peer->impl_->ple_emb_host[1] != nullptr &&
+                              ((m.ple_raw_dev != nullptr) == (m.tp_peer->impl_->ple_raw_dev != nullptr)) &&
+                              (m.ple_pageable[0].empty() == m.tp_peer->impl_->ple_pageable[0].empty()) &&
+                              (m.ple_pageable[1].empty() == m.tp_peer->impl_->ple_pageable[1].empty());
+    auto ple_gather = [&m, &ss, tokens, n, prev0, C, tp2_ple_once](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(C, n - c0);
+        if (tp2_ple_once && m.tp_rank == 1) {
+            Impl& m0 = *m.tp_peer->impl_;
+            bool ok = false, compact = false;
+            size_t bytes = 0;
+            {
+                std::unique_lock<std::mutex> lk(m0.tp2_ple.mu);
+                m0.tp2_ple.cv.wait(lk, [&] { return m0.tp2_ple.ready_c0[buf] >= c0 || m0.tp2_ple.aborted; });
+                if (m0.tp2_ple.ready_c0[buf] < c0 || !m0.tp2_ple.ready_ok[buf]) {
+                    e = "prefill: rank 0 PLE gather failed or aborted";
+                    return false;
+                }
+                ok = m0.tp2_ple.ready_ok[buf];
+                compact = m0.tp2_ple.ready_compact[buf];
+                bytes = m0.tp2_ple.ready_bytes[buf];
+            }
+            if (bytes > 0) std::memcpy(m.ple_emb_host[buf], m0.ple_emb_host[buf], bytes);
+            m.ple_compact[buf] = compact;
+            {
+                std::lock_guard<std::mutex> lk(m0.tp2_ple.mu);
+                m0.tp2_ple.done_c0[buf] = c0;
+            }
+            m0.tp2_ple.cv.notify_all();
+            return ok;
+        }
+        if (tp2_ple_once && m.tp_rank == 0 && c0 >= 2 * C) {
+            std::unique_lock<std::mutex> lk(m.tp2_ple.mu);
+            m.tp2_ple.cv.wait(lk, [&] { return m.tp2_ple.done_c0[buf] >= c0 - 2 * C || m.tp2_ple.aborted; });
+            if (m.tp2_ple.aborted) {
+                e = "prefill: rank 1 PLE consumer aborted";
+                return false;
+            }
+        }
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -4259,16 +4349,44 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // STRATA_PLE_COMPACT=1: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
         // buffer; ple_land uploads them and dequantizes on the device
+        bool ok = false;
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
             ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
             m.ple_compact[buf] = true;
-            return true;
+            ok = true;
+        } else {
+            m.ple_compact[buf] = false;
+            ok = ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
         }
-        m.ple_compact[buf] = false;
-        return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+        if (tp2_ple_once && m.tp_rank == 0) {
+            const size_t bytes = m.ple_compact[buf]
+                ? (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES
+                : (size_t) T * (size_t) N * sizeof(float);
+            {
+                std::lock_guard<std::mutex> lk(m.tp2_ple.mu);
+                m.tp2_ple.ready_ok[buf] = ok;
+                m.tp2_ple.ready_compact[buf] = m.ple_compact[buf];
+                m.tp2_ple.ready_bytes[buf] = bytes;
+                m.tp2_ple.ready_c0[buf] = c0;
+            }
+            m.tp2_ple.cv.notify_all();
+        }
+        return ok;
     };
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
+    // Declared after ple_next so on any early return ~Tp2PleAbort wakes a waiting peer BEFORE ~future() joins!
+    struct Tp2PleAbort {
+        Impl::Tp2PleSync* s = nullptr;
+        ~Tp2PleAbort() {
+            if (!s) return;
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                s->aborted = true;
+            }
+            s->cv.notify_all();
+        }
+    } tp2_ple_abort{tp2_ple_once ? (m.tp_rank == 0 ? &m.tp2_ple : &m.tp_peer->impl_->tp2_ple) : nullptr};
     int ple_buf = 0;
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
@@ -5336,7 +5454,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ref_ids = own_ids;
                             }
                             if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                      m.max_blocks, s, ref_sc, m.cs, active)) {
+                                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_f16)) {
                                 err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
                                 return false;
                             }
@@ -5647,6 +5765,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
                     int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
                     bool cpu_cold = false;                // auto: one-time costs in the window (no reading)
+                    bool cpu_ev0_recorded = false;        // Wave 1B: record cpu_ev[0] after resident experts in res_first mode
 #if STRATA_EXPERT_NIBBLE_BUILT
                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
 #endif
@@ -5774,6 +5893,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
                                                  "(RAM is short); the GPU streams every expert\n", what);
                         };
+                        // Wave 1B: zero-comm cnt-sorted 3-engine TP2+CPU partition (identical on Rank 0 and Rank 1)
+                        const bool tp2_cnt_split = m.tp != nullptr && m.tp_peer != nullptr && !stream_all &&
+                                                   tp2_cnt_split_enabled() && cpu_share_on() && T < stream_all_min();
+                        const int64_t tp2_l_idx = l - LB;
+                        const bool tp2_arm_l = tp2_cnt_split && (m.tp2_base_frac > 0.0) &&
+                                               (tp2_l_idx >= (int64_t) m.tp2_warm_rem || (((m.tp2_base_i + tp2_l_idx) & 1) != 0));
                         // auto shares only while the layers that share cost less per non-resident expert than their
                         // neighbours that do not.  #1282 (RX 7900 GRE + 5700X3D): every share lost, auto's 0.47 by
                         // 4.5%, the host's issue time per streamed expert rising 107 -> 200 us with the CPU busy -
@@ -5785,13 +5910,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             constexpr int64_t CPU_PROBE = 29;
                             constexpr int CPU_MIN_RATIOS = 3;
                             const int64_t i = m.cpu_layers++;
-                            cpu_arm = m.cpu_nratio < CPU_MIN_RATIOS ? (i & 1) != 0 : (i % CPU_PROBE == 0) != m.cpu_gate;
+                            if (tp2_cnt_split) {
+                                // Wave 1B: deterministic arm synced with Rank 1 (50:50 on warmup off-probes; no blind probes once warmed)
+                                cpu_arm = tp2_arm_l;
+                            } else if (m.tp != nullptr && tp2_use_bias && m.cpu_nratio >= CPU_MIN_RATIOS && m.cpu_gate) {
+                                // Legacy tp2_use_bias: skip blind off-probes once warmed so GPU0/GPU1 never stall 2x on AllReduce
+                                cpu_arm = true;
+                            } else {
+                                cpu_arm = m.cpu_nratio < CPU_MIN_RATIOS ? (i & 1) != 0 : (i % CPU_PROBE == 0) != m.cpu_gate;
+                            }
                             if (m.cpu_first_l < 0) m.cpu_first_l = l;
                             cpu_cold = l == m.cpu_first_l;
                             if (m.cpu_wall[0] == nullptr)
                                 for (cudaEvent_t& e : m.cpu_wall) cudaEventCreate(&e);
                             cpu_set = (int) (i & 1);
                             cudaEventRecord(m.cpu_wall[2 * cpu_set], m.cs);
+                        } else if (tp2_cnt_split && !tp2_arm_l) {
+                            cpu_arm = false;
                         }
                         if (cpu_maybe && cpu_arm) {
                             const size_t want = (size_t) T * N;
@@ -5890,12 +6025,89 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
                         rows_owned = 0;
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
-                            if (m.tp != nullptr && !tp_owns_expert(l, e)) { ids_h[(size_t) i] = -1; continue; }
-                            ++m.cnt[(size_t) e];
-                            ++rows_owned;
+                        std::vector<std::pair<int32_t, int32_t>> tp2_cpu_cand;
+                        if (tp2_cnt_split) {
+                            // Wave 1B: deterministic zero-comm cnt-sorted 3-engine TP2+CPU partition.
+                            // Both ranks observe identical ids_h, res0/res1, and frozen tp2_base_frac/tp2_arm_l.
+                            const int32_t ne = (int32_t) m.g->n_expert;
+                            std::vector<int32_t> cnt_all((size_t) ne, 0);
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = ids_h[(size_t) i];
+                                if (e < 0 || e >= ne) { err = "prefill: routed id out of range"; return false; }
+                                ++cnt_all[(size_t) e];
+                            }
+                            std::vector<int8_t> owner_of((size_t) ne, -1);
+                            std::vector<std::pair<int32_t, int32_t>> cold_all;
+                            cold_all.reserve((size_t) ne);
+                            int64_t res_exp[2] = {0, 0}, res_rows[2] = {0, 0};
+                            int64_t forced_cold0 = 0;
+                            for (int32_t e = 0; e < ne; ++e) {
+                                const int32_t c = cnt_all[(size_t) e];
+                                if (c == 0) continue;
+                                const size_t idx = (size_t) l * (size_t) ne + (size_t) e;
+                                const bool r_self = m.host_res != nullptr && m.cache != nullptr && m.host_res[idx] >= 0;
+                                const bool r_peer = m.tp_peer_res != nullptr && m.tp_peer_res[idx] >= 0;
+                                const bool res0 = (m.tp_rank == 0) ? r_self : r_peer;
+                                const bool res1 = (m.tp_rank == 0) ? r_peer : r_self;
+                                if (res0 || res1) {
+                                    const int8_t ow = (res0 && res1) ? (int8_t) ((l + e) & 1) : (res0 ? (int8_t) 0 : (int8_t) 1);
+                                    owner_of[(size_t) e] = ow;
+                                    ++res_exp[ow];
+                                    res_rows[ow] += c;
+                                    continue;
+                                }
+                                const bool can_parallel = m.src != nullptr && (m.src->pinned(l, e) || !m.src->transient(l, e));
+                                if (!can_parallel) {
+                                    owner_of[(size_t) e] = 0;
+                                    ++forced_cold0;
+                                } else {
+                                    cold_all.emplace_back(c, e);
+                                }
+                            }
+                            std::sort(cold_all.begin(), cold_all.end());
+                            const double eff_cpu_frac = tp2_arm_l ? m.tp2_base_frac : 0.0;
+                            const double cpu_tot_frac = eff_cpu_frac > 0.0 ? (eff_cpu_frac / (2.0 - eff_cpu_frac)) : 0.0;
+                            const size_t cpu_budget = (size_t) std::llround(cpu_tot_frac * (double) cold_all.size());
+                            const int nt_cap = cpu_share_nt();
+                            size_t n_cpu_plan = 0;
+                            int64_t plan_cpu_rows = 0;
+                            for (size_t i = 0; i < cold_all.size() && n_cpu_plan < cpu_budget; ++i) {
+                                const int32_t c = cold_all[i].first, e = cold_all[i].second;
+                                if (c > nt_cap || plan_cpu_rows + c > kShareRowsMax) break;
+                                owner_of[(size_t) e] = 0;
+                                tp2_cpu_cand.emplace_back(c, e);
+                                plan_cpu_rows += c;
+                                ++n_cpu_plan;
+                            }
+                            // LPT-balance remaining heavier cold experts between GPU 0 and GPU 1 to equalize (res_compute + cold_dma)
+                            // Exact integer weights: 1 cold DMA = 1000, 1 resident expert = 30, 1 token row = 1
+                            int64_t load0 = 30 * res_exp[0] + res_rows[0] + 1000 * forced_cold0;
+                            int64_t load1 = 30 * res_exp[1] + res_rows[1];
+                            for (size_t ii = cold_all.size(); ii > n_cpu_plan; --ii) {
+                                const int32_t c = cold_all[ii - 1].first, e = cold_all[ii - 1].second;
+                                const int64_t cost = 1000 + (int64_t) c;
+                                if (load0 <= load1) {
+                                    owner_of[(size_t) e] = 0;
+                                    load0 += cost;
+                                } else {
+                                    owner_of[(size_t) e] = 1;
+                                    load1 += cost;
+                                }
+                            }
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = ids_h[(size_t) i];
+                                if (owner_of[(size_t) e] != (int8_t) m.tp_rank) { ids_h[(size_t) i] = -1; continue; }
+                                ++m.cnt[(size_t) e];
+                                ++rows_owned;
+                            }
+                        } else {
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = ids_h[(size_t) i];
+                                if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                                if (m.tp != nullptr && !tp_owns_expert(l, e)) { ids_h[(size_t) i] = -1; continue; }
+                                ++m.cnt[(size_t) e];
+                                ++rows_owned;
+                            }
                         }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
@@ -5910,39 +6122,65 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return m.pp->peer != nullptr && m.pp->peer->has(l, e);
                         };
                         if (cpu_maybe) {
-                            std::vector<std::pair<int32_t, int32_t>> cand;   // (tokens, expert)
-                            int64_t nstream = 0;
-                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                                const int32_t c = m.cnt[(size_t) e];
-                                if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
-                                    continue;
-                                if (peer_takes(e)) continue;
-                                ++nstream;
-                                // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
-                                // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
-                                    cand.emplace_back(c, e);
-                            }
-                            std::sort(cand.begin(), cand.end());
-                            const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
-                            const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
-                            n_stream = nstream;
-                            // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
-                            // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
-                            // here, and an expert without a stable blob stays on the GPU.
-                            for (size_t i = 0; i < cand.size() && n_cpu < (int64_t) take; ++i) {
-                                const int32_t e = cand[i].second;
-                                if (rows_cpu + cand[i].first > kShareRowsMax) break;   // (only a wide group, STRATA_PREFILL_CPU_SHARE_NT, gets near it)
-                                const uint8_t* b = m.src->blob_stable(l, e);
-                                if (b == nullptr) continue;
-                                if (on_cpu.empty()) {
-                                    on_cpu.assign((size_t) m.g->n_expert, 0);
-                                    cpu_blob.assign((size_t) m.g->n_expert, nullptr);
+                            if (tp2_cnt_split) {
+                                int64_t nstream = 0;
+                                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                    const int32_t c = m.cnt[(size_t) e];
+                                    if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
+                                        continue;
+                                    if (peer_takes(e)) continue;
+                                    ++nstream;
                                 }
-                                on_cpu[(size_t) e] = 1;
-                                cpu_blob[(size_t) e] = b;
-                                rows_cpu += cand[i].first;
-                                ++n_cpu;
+                                n_stream = nstream;
+                                for (size_t i = 0; i < tp2_cpu_cand.size(); ++i) {
+                                    const int32_t c = tp2_cpu_cand[i].first, e = tp2_cpu_cand[i].second;
+                                    if (rows_cpu + c > kShareRowsMax) break;
+                                    const uint8_t* b = m.src->blob_stable(l, e);
+                                    if (b == nullptr) continue;
+                                    if (on_cpu.empty()) {
+                                        on_cpu.assign((size_t) m.g->n_expert, 0);
+                                        cpu_blob.assign((size_t) m.g->n_expert, nullptr);
+                                    }
+                                    on_cpu[(size_t) e] = 1;
+                                    cpu_blob[(size_t) e] = b;
+                                    rows_cpu += c;
+                                    ++n_cpu;
+                                }
+                            } else {
+                                std::vector<std::pair<int32_t, int32_t>> cand;   // (tokens, expert)
+                                int64_t nstream = 0;
+                                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                    const int32_t c = m.cnt[(size_t) e];
+                                    if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
+                                        continue;
+                                    if (peer_takes(e)) continue;
+                                    ++nstream;
+                                    // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
+                                    // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
+                                    if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                        cand.emplace_back(c, e);
+                                }
+                                std::sort(cand.begin(), cand.end());
+                                const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
+                                const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
+                                n_stream = nstream;
+                                // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
+                                // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
+                                // here, and an expert without a stable blob stays on the GPU.
+                                for (size_t i = 0; i < cand.size() && n_cpu < (int64_t) take; ++i) {
+                                    const int32_t e = cand[i].second;
+                                    if (rows_cpu + cand[i].first > kShareRowsMax) break;   // (only a wide group, STRATA_PREFILL_CPU_SHARE_NT, gets near it)
+                                    const uint8_t* b = m.src->blob_stable(l, e);
+                                    if (b == nullptr) continue;
+                                    if (on_cpu.empty()) {
+                                        on_cpu.assign((size_t) m.g->n_expert, 0);
+                                        cpu_blob.assign((size_t) m.g->n_expert, nullptr);
+                                    }
+                                    on_cpu[(size_t) e] = 1;
+                                    cpu_blob[(size_t) e] = b;
+                                    rows_cpu += cand[i].first;
+                                    ++n_cpu;
+                                }
                             }
                         }
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
@@ -5966,16 +6204,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             rows_local = rows_owned - rows_peer;
                         }
+                        // Wave 1B: Resident-first staged walk (STRATA_PF_RES_FIRST=1): partition local experts as
+                        // [all resident first, all cold streamed second], keeping off/slot_h/src_h coherent and
+                        // moe_combine in exact k=0..K-1 order (100% bit-exact).
+                        const bool res_first = pf_res_first_enabled() && !stream_all && m.host_res != nullptr && m.cache != nullptr;
+                        auto is_local_res = [&](int32_t e) -> bool {
+                            return m.host_res != nullptr && m.cache != nullptr && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                        };
                         // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
                         // (its combine takes every row from back_at on); alone, last as before
                         const bool cpu_mid = !on_peer.empty() && !on_cpu.empty();
                         {
                             int32_t r = 0;
-                            for (int32_t e = 0; e < m.g->n_expert; ++e)
-                                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
-                                    m.off[(size_t) e] = r;
-                                    r += m.cnt[(size_t) e];
-                                }
+                            if (res_first) {
+                                for (int pass = 0; pass < 2; ++pass)
+                                    for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                        if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+                                            (is_local_res(e) == (pass == 0))) {
+                                            m.off[(size_t) e] = r;
+                                            r += m.cnt[(size_t) e];
+                                        }
+                            } else {
+                                for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                    if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                                        m.off[(size_t) e] = r;
+                                        r += m.cnt[(size_t) e];
+                                    }
+                            }
                             for (int32_t e = 0; e < m.g->n_expert && cpu_mid; ++e)   // the CPU's block, before the peer's
                                 if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             // the peer's rows in order_peer's order (peer-held, then peer-streamed): its groups need them contiguous
@@ -5997,12 +6252,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             slot_h[(size_t) i] = p;
                             src_h[(size_t) p] = (int32_t) (i / K);
                         }
-                        // the experts, in id order: resident ones from VRAM, the others through the staging ring
+                        // the experts: resident first then cold streamed when res_first, else id order
                         std::vector<int32_t> order, order_peer;
-                        for (int32_t e = 0; e < m.g->n_expert; ++e)
-                            if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2) &&
-                                (on_cpu.empty() || !on_cpu[(size_t) e]))
-                                (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+                        size_t n_res = 0;
+                        if (res_first) {
+                            for (int pass = 0; pass < 2; ++pass) {
+                                for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                    if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || !on_peer[(size_t) e]) &&
+                                        (on_cpu.empty() || !on_cpu[(size_t) e]) && (is_local_res(e) == (pass == 0)))
+                                        order.push_back(e);
+                                if (pass == 0) n_res = order.size();
+                            }
+                            for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
+                                if (m.cnt[(size_t) e] > 0 && on_peer[(size_t) e] == 1 && (on_cpu.empty() || !on_cpu[(size_t) e]))
+                                    order_peer.push_back(e);
+                        } else {
+                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2) &&
+                                    (on_cpu.empty() || !on_cpu[(size_t) e]))
+                                    (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+                        }
                         for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)   // the peer-streamed ones last:
                             if (on_peer[(size_t) e] == 2) order_peer.push_back(e);        // their copies get the most time
                         // Aurora (STRATA_MMQ_RESIDENT_SORT_NE=1, opt-in): a layer whose experts are ALL resident and
@@ -6090,7 +6359,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
                             if (cpu_share_env() < 0.0) {
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
-                                cudaEventRecord(m.cpu_ev[0], m.cs);
+                                if (!res_first) {
+                                    cudaEventRecord(m.cpu_ev[0], m.cs);
+                                    cpu_ev0_recorded = true;
+                                }
                             }
                             cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, cpu_x_async, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();
@@ -6751,7 +7023,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // event releasing them all, as in the streamed walk).
                         const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         const bool gg_now = group_gather || group_resident;
-                        const int stage_n = group_resident ? STAGE_GRP : STAGE;
+                        // Wave 1B: full m.ring lookahead in !stream_all staged walk (uses already-allocated m.stage_dev slots)
+                        const bool exact_pending = pf_res_first_enabled() && !stream_all;
+                        int stage_n = exact_pending ? std::min(std::max(STAGE_GRP, m.ring), ring_cap())
+                                                    : (group_resident ? STAGE_GRP : STAGE);
+                        while (stage_n > STAGE && m.stage_dev[stage_n - 1] == nullptr) --stage_n;
+                        size_t pending = 0;   // in-flight + open-group staged slots; decremented only when m.used is recorded
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                         int stage_next = 0;
                         std::vector<int> stage_of(order.size(), -1);
@@ -6883,6 +7160,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int rel = gg_slots[gg_nslots - 1];
                                     cudaEventRecord(m.used[rel], m.cs);
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                                    if (exact_pending) pending -= (size_t) gg_nslots;
                                 }
                                 gg_nslots = 0;
                                 g8.launched();
@@ -6911,6 +7189,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int rel = gg_slots[gg_nslots - 1];
                                 cudaEventRecord(m.used[rel], m.cs);
                                 for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                                if (exact_pending) pending -= (size_t) gg_nslots;
                             }
                             gg_nslots = 0;
                             gg.first = gg.n;
@@ -6953,6 +7232,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int rel = gg_slots[gg_nslots - 1];
                                     cudaEventRecord(m.used[rel], m.cs);
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                                    if (exact_pending) pending -= (size_t) gg_nslots;
                                 }
                                 gg_nslots = 0;
                                 fz_j0 = j + 1;
@@ -6995,7 +7275,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                m.grp_d + (size_t) c * mmq_db, m.cs);
                                         }
                                     }
-                                    if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                    if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; if (exact_pending) --pending; }
                                     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
                                     if (gg_now) {   // also when the last entry was direct (a no-op without gathers)
                                         flush(0);
@@ -7033,7 +7313,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         cudaMemsetAsync(m.grp_d + (size_t) (q + 1) * mmq_db, 0, MMQ_TAIL, m.cs);
                                     }
                                 }
-                                if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; if (exact_pending) --pending; }
                                 if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
                                 }
                                 // the group's products: gate/up, swiglu, the group's H to q8_1, down
@@ -7176,7 +7456,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::native_expert_grouped(FL, (const unsigned long long*) rec, (const int32_t*) (rec + 8),
                                                                            (const int32_t*) (rec + 16), (const int32_t*) (rec + 24),
                                                                            m.src_dev + fo0, 1, fne, m.fr_xq, m.fr_scr, m.Dm, m.cs, 1);
-                                    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; if (exact_pending) --pending; }
                                     return true;
                                 }
                             }
@@ -7192,7 +7472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; if (exact_pending) --pending; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
@@ -7226,32 +7506,74 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (stream_all && group_gather) give_back(consumed);
                         } else if (!stream_all) {
                             size_t staged = 0;
-                            size_t pending = 0;
                             // P4-SMALL: the layer's tables from the routed experts' row bounds (absolute, uploaded above), once; every
                             // batch of experts below reads its own experts' tiles out of them (the streamed path's fused::group, from bounds)
                             if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
-                            const bool stream_ahead = stream_ahead_enabled();
-                            const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
-                            for (size_t j = 0; j < order.size(); ++j) {
-                                // Resident experts occupy no staging slot. Keep STAGE actual transfers ahead,
-                                // rather than STAGE positions in the mixed resident/streamed order.
-                                while (staged < order.size() && (stream_ahead ? pending < STAGE : staged <= j + lookahead)) {
+                            if (exact_pending) {
+                                // Wave 1B: resident-first staged walk + full m.ring lookahead.
+                                // Pre-queue the first min(n_cold, stage_n - MMQ_GROUP) cold expert DMAs on m.copy BEFORE
+                                // launching the resident expert groups, so PCIe streaming overlaps resident compute.
+                                staged = res_first ? n_res : 0;
+                                const size_t pre_cap = (size_t) std::max(MMQ_GROUP, stage_n - MMQ_GROUP);
+                                size_t pre_unpinned = 0;
+                                while (staged < order.size() && pending < pre_cap) {
+                                    if (job_of[staged] >= 0 && pre_unpinned >= (size_t) MMQ_GROUP) break;
                                     if (!stage_one(staged)) return false;
                                     if (stage_of[staged] >= 0) ++pending;
+                                    if (job_of[staged] >= 0) ++pre_unpinned;
                                     ++staged;
                                 }
-                                const int32_t e = order[j];
-                                if (stage_of[j] < 0) {
-                                    ++stats_.experts_resident;
-                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
-                                                 m.host_res[(size_t) l * m.g->n_expert + e])) return false;
-                                } else {
-                                    if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
-                                        pt.mark(kPfWaitCopy, cs);
-                                        cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    if (res_first && j == n_res && rows_cpu > 0 && cpu_share_env() < 0.0 && !cpu_ev0_recorded) {
+                                        // Record cpu_ev[0] AFTER resident experts so cpu_g_ms EMA only measures cold streaming time
+                                        cudaEventRecord(m.cpu_ev[0], m.cs);
+                                        cpu_ev0_recorded = true;
                                     }
-                                    if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
-                                    --pending;   // compute recorded the slot's release event before any reuse
+                                    if (!res_first || j >= n_res) {
+                                        while (staged < order.size() && pending < (size_t) stage_n) {
+                                            if (!stage_one(staged)) return false;
+                                            if (stage_of[staged] >= 0) ++pending;
+                                            ++staged;
+                                        }
+                                    }
+                                    const int32_t e = order[j];
+                                    if (stage_of[j] < 0) {
+                                        ++stats_.experts_resident;
+                                        if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
+                                                     m.host_res[(size_t) l * m.g->n_expert + e])) return false;
+                                    } else {
+                                        if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
+                                            pt.mark(kPfWaitCopy, cs);
+                                            cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                                        }
+                                        // pending is decremented ONLY when flush()/compute() actually records m.used
+                                        if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
+                                    }
+                                }
+                            } else {
+                                const bool stream_ahead = stream_ahead_enabled();
+                                const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    // Resident experts occupy no staging slot. Keep STAGE actual transfers ahead,
+                                    // rather than STAGE positions in the mixed resident/streamed order.
+                                    while (staged < order.size() && (stream_ahead ? pending < STAGE : staged <= j + lookahead)) {
+                                        if (!stage_one(staged)) return false;
+                                        if (stage_of[staged] >= 0) ++pending;
+                                        ++staged;
+                                    }
+                                    const int32_t e = order[j];
+                                    if (stage_of[j] < 0) {
+                                        ++stats_.experts_resident;
+                                        if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
+                                                     m.host_res[(size_t) l * m.g->n_expert + e])) return false;
+                                    } else {
+                                        if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
+                                            pt.mark(kPfWaitCopy, cs);
+                                            cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                                        }
+                                        if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
+                                        --pending;   // compute recorded the slot's release event before any reuse
+                                    }
                                 }
                             }
                         } else {
@@ -7298,7 +7620,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
-                        if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
+                        if (cpu_share_env() < 0.0) {
+                            if (!cpu_ev0_recorded) cudaEventRecord(m.cpu_ev[0], m.cs);
+                            cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
+                        }
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
                         if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
                             m.cpu_pend = true;
@@ -9298,6 +9623,41 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         for (int64_t off = 0; off < n; off += step_C) {
             if (should_stop && should_stop()) { err = "cancelled"; body_ok = false; break; }
             const int64_t sub_n = std::min(step_C, n - off);
+            // Wave 1B: freeze deterministic TP2+CPU partition parameters and reset single-rank PLE handshake before launching Rank 1
+            {
+                const int req_cold_pct = tp2_cold_pct0();
+                const bool auto_mode = cpu_share_env() < 0.0;
+                const bool can_cpu = cpu_pool_ != nullptr && cpu_share_on() && !impl_->cpu_dead &&
+                                     !g_share_blocked.load(std::memory_order_acquire) && req_cold_pct != 50;
+                const int64_t base_i = impl_->cpu_layers;
+                const int warm_rem = (can_cpu && auto_mode && impl_->cpu_nratio < 3) ? std::max<int>(0, 6 - (int) base_i) : 0;
+                double base_frac = 0.0;
+                if (can_cpu) {
+                    if (req_cold_pct > 50) {
+                        const double p0 = (double) req_cold_pct / 100.0;
+                        base_frac = std::clamp(2.0 - 1.0 / p0, 0.05, 0.9);
+                    } else if (!auto_mode) {
+                        base_frac = std::clamp(cpu_share_env(), 0.0, 0.9);
+                    } else if (impl_->cpu_nratio < 3 || impl_->cpu_gate) {
+                        base_frac = std::clamp(impl_->cpu_share_now, 0.05, 0.9);
+                    }
+                }
+                impl_->tp2_base_i = base_i;
+                impl_->tp2_warm_rem = warm_rem;
+                impl_->tp2_base_frac = base_frac;
+                impl_->tp_peer->impl_->tp2_base_i = base_i;
+                impl_->tp_peer->impl_->tp2_warm_rem = warm_rem;
+                impl_->tp_peer->impl_->tp2_base_frac = base_frac;
+                std::lock_guard<std::mutex> lk(impl_->tp2_ple.mu);
+                for (int b = 0; b < 2; ++b) {
+                    impl_->tp2_ple.ready_c0[b] = -1;
+                    impl_->tp2_ple.done_c0[b] = -1;
+                    impl_->tp2_ple.ready_ok[b] = false;
+                    impl_->tp2_ple.ready_compact[b] = false;
+                    impl_->tp2_ple.ready_bytes[b] = 0;
+                }
+                impl_->tp2_ple.aborted = false;
+            }
             static const bool use_tp_worker = [] {
                 const char* v = std::getenv("STRATA_PF_TP_WORKER");
                 return !(v != nullptr && v[0] == '0');

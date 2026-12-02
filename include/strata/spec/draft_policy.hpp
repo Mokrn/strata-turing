@@ -315,6 +315,13 @@ public:
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p, int depth = 0) const;  // acceptance of an MTP draft that came with probability p
 
+    /// Dedicated online calibrated acceptance buckets for DFlash2 (separate from MTP's pa_ok_/pa_n_),
+    /// with greedy (temp==0) vs sampled (temp>0) regime separation so they never cross-contaminate.
+    void set_df2_sampling(bool sampled);
+    void observe_df2_probs(const float* p, int n_window_drafts, int accepted, bool sampled = false);
+    double df2_draft_rate(double p, bool sampled = false) const;
+    int choose_df2_window(const float* dprob, int cap, bool sampled = false) const;
+
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
@@ -357,6 +364,8 @@ private:
     double clamp_sample(int t, double ms) const;
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{}, pa_ok_d1_{}, pa_n_d1_{}; // depth 0 and depth >= 1 buckets (decayed)
+    std::array<double, kPBuckets> df2_ok_{}, df2_n_{};     // dedicated DFlash2 probability -> acceptance buckets (decayed)
+    int df2_sampled_regime_ = -1;                          // -1: unset, 0: greedy (temp==0), 1: sampled (temp>0)
     std::array<double, kPBuckets> tb_ok_{}, tb_n_{};       // 1-fork Branch B root hits / misses where Branch A missed at parent
     double draft_branch_ms_ = 0.35;                        // EMA cost of 1 secondary branch draft pass (ms)
     double draft_branch_n_ = 0.0;

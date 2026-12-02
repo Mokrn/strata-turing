@@ -396,7 +396,10 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    struct alignas(64) PaddedState {
+        std::atomic<int32_t> v{0};
+    };
+    std::unique_ptr<PaddedState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
@@ -466,8 +469,12 @@ private:
     std::unique_ptr<DepExpert[]> dep_;
     bool dep_on_ = true;
     bool dep_fuse_hq_ = false;
-    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1, dep_n_act_ = 0;
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1, dep_n_act_ = 0, dep_total_ = 0;
+    alignas(64) std::atomic<uint32_t> dep_next_{0};
+    alignas(64) std::atomic<uint32_t> dep_workers_done_{0};
+    alignas(64) std::atomic<uint32_t> dep_epoch_{0};
     void dep_task(int i);
+    void drain_dep(int id);
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

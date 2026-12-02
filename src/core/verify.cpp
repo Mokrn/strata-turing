@@ -1118,7 +1118,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, tp_ != nullptr) &&
               mapped((2 + 2 * T + 4) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, tp_ != nullptr) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, tp_ != nullptr) &&
-              mapped(sizeof(strata::kernels::TpHeadSampleCfg) + (size_t) T * strata::kernels::kTpHeadMaxHistLen * sizeof(int32_t) + 64,
+              mapped(sizeof(strata::kernels::TpHeadSampleCfg) +
+                         ((size_t) T * strata::kernels::kTpHeadMaxHistLen +
+                          (size_t) T * (1 + strata::core::kSpecQStride)) * sizeof(int32_t) + 64,
                      (void**) &h_igs_, (void**) &m_igs_, tp_ != nullptr) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
@@ -4434,10 +4436,33 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     const bool sampled_req = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool has_pen = hist_d_ != nullptr && hist_len_ > 0 && sampling_.penalty_last_n > 0;
     const bool pen_in_graph = has_pen && hist_h_ != nullptr && hist_len_ <= strata::kernels::kTpHeadMaxHistLen;
+    const bool spec_wants_q = sampled_req && !measure && spec_q_ != nullptr && spec_nq_ > 0 && T > 1;
+    const bool spec_prob_req = spec_wants_q && fork == 0 && T <= strata::kernels::kVerifyMaxT;
     const bool tp_in_graph_sampled = tp_head_sharded_ && tp_head_fast && h_igs_ != nullptr && tp2_samp_scratch_ != nullptr &&
                                      tp2_head_out_ != nullptr && head_sampling_ && (sampled_req || has_pen) &&
                                      (!has_pen || pen_in_graph) && sampling_.logit_bias == nullptr && !measure &&
-                                     spec_nq_ == 0 && T <= strata::kernels::kVerifyMaxT;
+                                     (!spec_wants_q || spec_prob_req) && T <= strata::kernels::kVerifyMaxT;
+    auto pack_spec_q_payload = [&](int32_t* spay, int& out_nq, int& out_qk) {
+        const int nq = std::min(spec_nq_, T - 1);
+        int max_len = 0;
+        for (int r = 0; r < nq; ++r) {
+            const int32_t* qrow = spec_q_ + (size_t) r * strata::core::kSpecQStride;
+            int len = 0;
+            while (len < strata::core::kSpecQEntries && qrow[len] >= 0) ++len;
+            if (len > max_len) max_len = len;
+        }
+        const int qk = std::max(1, std::min(max_len, strata::kernels::kTpHeadMaxSpecQ));
+        std::memcpy(spay, tokens + 1, (size_t) (T - 1) * sizeof(int32_t));
+        int32_t* qdst = spay + (T - 1);
+        for (int r = 0; r < nq; ++r) {
+            const int32_t* qrow = spec_q_ + (size_t) r * strata::core::kSpecQStride;
+            std::memcpy(qdst + (size_t) r * (size_t) (2 * qk), qrow, (size_t) qk * sizeof(int32_t));
+            std::memcpy(qdst + (size_t) r * (size_t) (2 * qk) + qk, qrow + strata::core::kSpecQEntries,
+                        (size_t) qk * sizeof(int32_t));
+        }
+        out_nq = nq;
+        out_qk = qk;
+    };
     if (h_igs_ != nullptr && !pre) {
         strata::kernels::TpHeadSampleCfg cfg{};
         cfg.seq = ++tp_head_seq_;
@@ -4458,6 +4483,14 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
             if (pen_in_graph) {
                 cfg.hist_len = hist_len_;
                 std::memcpy(reinterpret_cast<int32_t*>(h_igs_ + 1), hist_h_, (size_t) T * (size_t) hist_len_ * sizeof(int32_t));
+            }
+            if (spec_prob_req) {
+                const int32_t spec_off = pen_in_graph ? (T * hist_len_) : 0;
+                int nq = 0, qk = 0;
+                pack_spec_q_payload(reinterpret_cast<int32_t*>(h_igs_ + 1) + spec_off, nq, qk);
+                cfg.spec_nq = nq;
+                cfg.spec_q_off = spec_off;
+                cfg.spec_q_k = qk;
             }
         }
         *h_igs_ = cfg;
@@ -4484,6 +4517,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
+        const bool ple_pf = !ss.ple.table->locked();
         if (fork > 0) {
             int32_t prev_hist[kVerifyMaxT + 1][2];
             prev_hist[0][0] = ss.ple_prev[0];
@@ -4494,7 +4528,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev_hist[t + 1][0] = prev[1];
                 prev_hist[t + 1][1] = tokens[t];
-                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+                if (ple_pf) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         } else {
             int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -4502,7 +4536,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
-                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+                if (ple_pf) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         }
     }
@@ -4859,7 +4893,8 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (tp_peer_ != nullptr) {
         const OnDevice on_peer(tp_peer_->device_);
-        const cudaError_t pse = cudaStreamSynchronize(tp_peer_->cs_);
+        cudaError_t pse = cudaStreamQuery(tp_peer_->cs_);
+        if (pse == cudaErrorNotReady) pse = cudaStreamSynchronize(tp_peer_->cs_);
         if (pse != cudaSuccess) { err = std::string("verify (tp1): ") + cudaGetErrorString(pse); return false; }
         tp_peer_->commit_pending_ = false;
     }
@@ -4887,6 +4922,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (tp_in_graph_sampled) {
+        if (spec_prob_req) ++spec_windows;
         spec_q_ = nullptr;
         spec_nq_ = 0;
     } else if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
@@ -4898,7 +4934,8 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
                                        tp_->p2p_head_arg(0) != nullptr && tp_->p2p_head_flag(0) != nullptr &&
                                        tp2_samp_scratch_ != nullptr && tp_peer_->tp2_samp_scratch_ != nullptr &&
                                        tp2_head_out_ != nullptr && tp_peer_->tp2_head_out_ != nullptr &&
-                                       !measure && spec_nq_ == 0 && sampling_.logit_bias == nullptr && T <= 16;
+                                       !measure && (!spec_wants_q || (spec_prob_req && h_igs_ != nullptr && m_igs_ != nullptr)) &&
+                                       sampling_.logit_bias == nullptr && T <= 16;
         bool tp2_shortlist_done = false;
         if (can_tp2_shortlist) {
             const int32_t* h1_dev = nullptr;
@@ -4930,16 +4967,26 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
                 }
             }
             if (sp.penalty_last_n <= 0 || h1_dev != nullptr) {
+                const int32_t* spec_pay_m = nullptr;
+                int post_nq = 0, post_qk = 0;
+                if (spec_prob_req && h_igs_ != nullptr && m_igs_ != nullptr) {
+                    pack_spec_q_payload(reinterpret_cast<int32_t*>(h_igs_ + 1), post_nq, post_qk);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    strata_store_fence();
+                    spec_pay_m = reinterpret_cast<const int32_t*>(m_igs_ + 1);
+                }
                 const uint32_t post_seq = ++tp_head_seq_;
                 tp2_shortlist_done = strata::kernels::sample_tokens_tp2_p2p(
                     head_logits_, (int) head_local_n_, head_row0_, cs_, device_,
                     tp_peer_->head_logits_, (int) tp_peer_->head_local_n_, tp_peer_->head_row0_, tp_peer_->cs_, tp_peer_->device_,
                     T, (int) n_vocab_, hist_d_, h1_dev, hist_len_, sp, sp_b, fork, post_seq,
                     tp2_head_out_, tp_peer_->tp2_head_out_, tp2_samp_scratch_, tp_peer_->tp2_samp_scratch_,
-                    tp_->p2p_head_arg(0), tp_->p2p_head_flag(0), m_out_, multi_sib);
+                    tp_->p2p_head_arg(0), tp_->p2p_head_flag(0), m_out_, multi_sib,
+                    spec_pay_m, post_nq, post_qk);
             }
         }
         if (tp2_shortlist_done) {
+            if (spec_prob_req) ++spec_windows;
             spec_q_ = nullptr;
             spec_nq_ = 0;
             (void) cudaStreamQuery(cs_);
@@ -4949,7 +4996,9 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
             }
             {
                 const OnDevice on_peer(tp_peer_->device_);
-                if (cudaStreamSynchronize(tp_peer_->cs_) != cudaSuccess) {
+                cudaError_t pse = cudaStreamQuery(tp_peer_->cs_);
+                if (pse == cudaErrorNotReady) pse = cudaStreamSynchronize(tp_peer_->cs_);
+                if (pse != cudaSuccess) {
                     err = "verify (tp1): the TP2 head sampling failed";
                     return false;
                 }

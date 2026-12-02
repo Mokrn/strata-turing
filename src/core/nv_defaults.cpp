@@ -52,6 +52,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            // Wave 1B: bit-exact QSA two-pass (FP32 & FP16 pooled keys), fused GDN conv+L2 & split-smem TC recurrence (98.8 KB <= 101.4 KB sm_86 opt-in), and fz_staged with CPU share
+            {"STRATA_SELECT_TWO_PASS", "1"},
+            {"STRATA_GDN_CONVL2", "2"},
+            {"STRATA_GDN_TC", "1"},
+            {"STRATA_PF_SHARE_OWN", "1"},
         };
     } else if (mj == 6 && mn == 0) {
         if (off("STRATA_SM60_PERF")) return t;

@@ -2,7 +2,7 @@
 
 > **Purpose**: Single source of truth for all past experiments, verified wins, rejected dead-ends (DO NOT REPEAT), `sm_86` hardware utilization gaps, and true from-scratch rewrite opportunities. Start any new optimization session by reading this document.
 >
-> **Last Updated**: 2026-11-29 | **Current Baseline**: `v1.6.0` (tag `v1.6.0`, commit `8494088`) + 3 local uncommitted verified improvements (`kq_avx2.cpp`, `ngram.cpp`, `prefill.cpp`).
+> **Last Updated**: 2026-12-02 | **Current Baseline**: `v1.8.0` (Dual RTX 3080 20GB `sm_86` + TR 3960X: `164.96–167.04 tok/s` @ 122K `temp=0` [T2 peak `197.76 tok/s`], `151.64–158.67 tok/s` @ 122K `temp=0.6 pp=1.5` [peak `173.44 tok/s`], `155.91 tok/s` & `799 ms` follow-up TTFT @ **205K** extreme context, `32.01 s` cold 122K prefill [`-3.62 s / -10.2%`], `820 ms` follow-up TTFT [`-12.2%`]).
 
 ---
 
@@ -212,6 +212,19 @@ Ranked by **Engineering ROI × Real-World Impact** (assuming full permission to 
     - `CPU_SHARE_50` (`auto, PCT=50` — symmetric baseline): `p_ms = 4024 ms (+10.5% SLOWER!)` (`wait_copy = 340.0 ms`, `pf_wall = 843.8 ms`), `decode = 154.73 tok/s`, `turn_wall = 96.22 tok/s`.
     - `CPU_SHARE_67` (`auto, PCT=67` — balanced 3-engine): **`p_ms = 3549 ms (-2.5% vs BASE, -11.8% vs PCT=50)`** (`wait_copy = 317.5 ms [-74.6 ms]`, `pf_wall = 737.0 ms`), **`decode = 157.48 tok/s (+4.71%)`**, **`turn_wall = 99.42 tok/s`**, `xids = 0`.
     - `FULL_NEW_STACK` (`CPU_SHARE=auto, PCT=67, SPEC_LIVE_COST=1, ADAPT_IDLE_SWAPS=256`): **`p_ms = 3549 ms`**, **`wait_copy = 312.6 ms (-79.5 ms)`**, `pf_wall = 729.0 ms`, **`decode = 155.70 tok/s (+3.53%, t1 peak 204.70 tok/s)`**, `turn_wall = 98.67 tok/s`, `xids = 0`.
+
+### `v1.8.0` Full-Stack Lossless Campaign (Verified on `192.168.10.91`, 0 New CUDA Spills, 0 New Xids, 0 OOM)
+- **Shipped ON by Default (All 100% Lossless, Individually Gated & A/B Verified)**:
+  1. **DFlash2 Top-16 In-Graph TP=2 Probabilistic Rejection Sampling + `temp=1.0` Pre-Draw Confidence (`dflash2.cu/cpp`, `sampler.cu`, `verify.cpp`, `generate.cpp`, `STRATA_DF2_PROB_SAMPLE=1`)**: Exports Top-16 `(id, q_prob)` from `select_kernel` and runs `min(1, p(d)/q(d))` + residual `norm(max(0, p-q))` **in-graph inside `tp2_head_merge_kernel`** (0 extra smem, 0 spills, removes 7.95 MiB full-logits gather). Key bug caught during ablation: reporting `temp=1.0` `1/z_raw` (pre-draw) prevents `temp=0.6` sharpening from inflating window `T` by `+38%`. Combined with sampled-only `STRATA_DF2_COST_WIN=1`, boosted 122K `temp=0.6, pp=1.5` decode from `147.82 → 151.64–157.71 tok/s` (`+2.6% ~ +6.7%`, peak `173.44 tok/s`).
+  2. **DFlash2 Fixed-`B=8` `Q4_0` `cp.async` + `mma.sync.m16n8k32` INT8 TC + Precomputed `xsum` (`dflash2.cu/cpp`, `STRATA_DF2_Q4_TC=1`)**: 0 spills, `< 24 KB` smem; single-factor A/B lifted `T2_det` `154.85 → 158.61 tok/s (+2.43%)` and `T2_t06` `149.89 → 160.15 tok/s (+6.84%)`.
+  3. **VRAM-Hit MoE `GRP_NC=8` + `cp.async` + `mma.sync.m16n8k32` INT8 TC (`iq_kernels.cu`, `STRATA_S27_TC=1`)**: Preserves `16` output rows/CTA (`grid.x = 80/160` saturating 68 SMs, `11.75–12.75 KB` smem, 0 spills) across `Q4_K`/`Q5_K` GU and `Q5_1`/`Q8_0` Down; cut window time `16.43 → 15.87 ms/win (-0.56 ms/win)`.
+  4. **Dense `Q4_0`/`Q6_K`/`IQ3_S`/`IQ4_XS` 2-Stage `cp.async` INT8 TC Extension at `T=5..16` (`dense_i8_tc.cu`, `native_mmvq.cu`, `STRATA_DENSE_I8_TC_EXT=1`)**: 46/46 kernels 0 spills, `9.0–11.5 KB` smem, safely guarded against `q4/q6/q8_packed_registry()`.
+  5. **3-Engine Prefill Overhaul (`prefill.cpp`, `qsa_select.cu`, `nv_defaults.cpp`)**: Resident-First staged walk + full `m.ring` lookahead (`STRATA_PF_RES_FIRST=1`, bit-exact), zero-comm `cnt`-sorted TP2+CPU partition (`STRATA_TP2_CNT_SPLIT=1`) + `STRATA_PF_SHARE_OWN=1`, single-rank TP2 PLE gather (`STRATA_TP2_PLE_ONCE=1`), `kl=0` FP16 Two-Pass shortcut (`qsa_select.cu`), and `STRATA_GDN_TC=1` / `STRATA_GDN_CONVL2=2` defaults. Cut 122K cold prefill `35,633 → 32,011 ms (-10.2%, -3.62 s)` and follow-up TTFT `934 → 820 ms (-12.2%)`.
+  6. **CPU Pool, 2 MiB THP PLE, Incremental Suffix/RollingSuffix, Parallel Snapshot & Burst SSE (`ngram.cpp`, `pool.hpp/cpp`, `kq_avx2.cpp`, `conversation_snapshot.cpp`, `generate.cpp`, `serve/server.py`)**: Anonymous 2 MiB THP PLE (`STRATA_PLE_HUGEPAGE=1`, `AnonHugePages: 103 GB`), AVX2 `iq4nl_dequant_row` + zero decode `madvise`, 64B padded `wstate_` + 16-float Down alignment + CAS-free `mode_ == 11` (`360/360` `pool_tasks_test`), `kq_avx2` `kMaxStackT=32`, incremental `SuffixDrafter` + delta `RollingSuffixSource`, sparse `res_patch` in `apply_pending`, zero-copy `std::from_chars`, parallel host `std::memcpy` snapshots + selective suffix `kv_stream` invalidation, and burst-coalesced SSE + O(N) `api_monitor`.
+- **Honest Rejected / Opt-In Only (`=0` by Default)**:
+  - **DEAD END #8 — `STRATA_GR_Q8_V4=0` (`fused_gr.cu`)**: 0 spills and `gr_parity` 0 failures, **but measured `+1.06 ms/win` slower (`17.49 vs 16.43 ms/win`)** due to extra prequant global write/read + 320-block `atomicAdd` contention. Kept opt-in (`default 0`).
+  - **DEAD END #9 — `STRATA_QSA_UNION_KV=0` (`qsa_prompt_attn.cu`)**: 0 spills, **but regressed 122K `DET` decode `158.86 → 151.35 tok/s` (`-4.7%`)** because `94.6 KB` `SmemUnion` shrinks `sm_86` L1 cache to 32 KB (same L1 effect as `GR_V3`) + adds 12 prep-kernel barriers. Kept opt-in (`default 0`).
+  - **`STRATA_DF2_COST_WIN=1` (Sampled-Only Default)**: Boosted 122K `temp=0.6` by `+9.89 tok/s`, while hurting greedy `temp=0` (`158.86 → 151.92`) due to probe overhead vs hand-tuned `--draft-conf 0.50`; solved cleanly by defaulting to sampled-only (`mode=1`, `=2` for all, `=0` off), delivering **BOTH** `164.96 tok/s` greedy AND `151.64–157.71 tok/s` sampled!
 
 ---
 

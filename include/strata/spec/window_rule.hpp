@@ -25,7 +25,34 @@ struct WindowRuleIn {
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
+    int df2_cost_rows = 0;       ///< STRATA_DF2_COST_WIN: > 0 overrides static --draft-conf with calibrated live-cost width
 };
+
+/// STRATA_DF2_COST_WIN=0|1|2: calibrated live-cost window selection for DFlash2:
+///   0 = OFF (static --draft-conf)
+///   1 = sampled requests only (temp > 0, default when STRATA_SPEC_LIVE_COST=1; keeps greedy on tuned --draft-conf)
+///   2 = all requests (both greedy and sampled)
+inline int df2_cost_win_mode() {
+    static const int mode = [] {
+        if (const char* e = std::getenv("STRATA_DF2_COST_WIN"); e != nullptr && e[0] != '\0') {
+            if (e[0] == '0') return 0;
+            if (e[0] == '2' || e[0] == 'a' || e[0] == 'A') return 2;
+            return 1;
+        }
+        const char* lc = std::getenv("STRATA_SPEC_LIVE_COST");
+        return (lc != nullptr && lc[0] == '1') ? 1 : 0;
+    }();
+    return mode;
+}
+
+inline bool df2_cost_win_enabled() {
+    return df2_cost_win_mode() > 0;
+}
+
+inline bool df2_cost_win_for(bool sampled) {
+    const int m = df2_cost_win_mode();
+    return m >= 2 || (m == 1 && sampled);
+}
 
 /// The cost-aware MTP window applies only to the MTP chain's own candidates.
 inline bool cost_window_applies(bool use_mtp, bool spec_cost, bool df2_active, bool first_window) {
@@ -62,7 +89,9 @@ inline int choose_window(const WindowRuleIn& in) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
     }
-    if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
+    if (in.df2_active && !in.first_window && in.df2_cost_rows > 0) {
+        T = std::clamp(in.df2_cost_rows, 1, in.cap);
+    } else if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
         T = 1;
         double chain = 1.0;
         while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;

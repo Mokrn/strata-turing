@@ -902,7 +902,8 @@ bool tp2_peer_adapt(
         strata::core::FileExpertSource& src, strata::core::ExpertSource* srcp,
         std::vector<uint8_t>& in_flight, bool evict_sync, bool& res_dirty,
         std::vector<int32_t>& res_dirty_idx, int64_t& swapped_out, ExcludeFn&& extra_excl,
-        const std::vector<AdaptSwapItem>* pre_swaps1 = nullptr) {
+        const std::vector<AdaptSwapItem>* pre_swaps1 = nullptr,
+        std::vector<int32_t>* evicted_out = nullptr) {
     swapped_out = 0;
     if (st1 == nullptr || ev1 == nullptr || res1.empty()) return true;
     using Swap1 = AdaptSwapItem;
@@ -965,6 +966,9 @@ bool tp2_peer_adapt(
         pend1.emplace_back((int32_t) in, slot);
         if (!in_flight.empty()) in_flight[in] = 1;
     }
+    if (evicted_out != nullptr) {
+        for (const Swap1& s : swaps1) evicted_out->push_back((int32_t) ((size_t) s.layer * (size_t) n_expert + (size_t) s.out));
+    }
     if (evict_sync) {
         for (const Swap1& s : swaps1) res_dirty_idx.push_back((int32_t) ((size_t) s.layer * (size_t) n_expert + (size_t) s.out));
         res_dirty = true;
@@ -982,7 +986,8 @@ int64_t tp2_p2p_rebalance(
         int dev1, strata::core::ExpertCache& cache1, std::vector<int32_t>& res1,
         cudaStream_t st1, cudaEvent_t ev1, std::vector<std::pair<int32_t, int32_t>>& pend1,
         const std::vector<float>& usage, int64_t n_layers, int64_t n_expert,
-        bool evict_sync, bool& res_dirty, std::vector<int32_t>& res_dirty_idx) {
+        bool evict_sync, bool& res_dirty, std::vector<int32_t>& res_dirty_idx,
+        std::vector<int32_t>* evicted_out = nullptr) {
     static const int max_rebal = [] {
         const char* v = std::getenv("STRATA_TP2_P2P_REBALANCE");
         if (v == nullptr) return 0;   // opt-in experimental P2P hot<->cold expert rebalance
@@ -1045,6 +1050,10 @@ int64_t tp2_p2p_rebalance(
         res1[idx1] = strata::core::kNotResident;
         pend0.emplace_back((int32_t) idx1, slot0);
         pend1.emplace_back((int32_t) idx0, slot1);
+        if (evicted_out != nullptr) {
+            evicted_out->push_back((int32_t) idx0);
+            evicted_out->push_back((int32_t) idx1);
+        }
         if (evict_sync) {
             res_dirty_idx.push_back((int32_t) idx0);
             res_dirty_idx.push_back((int32_t) idx1);
@@ -1831,14 +1840,21 @@ void extra_sources_append(const int32_t* t, size_t n) {
 
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
     out.clear();
-    std::string text(s);
-    for (char& c : text) if (c == ',') c = ' ';
-    std::istringstream input(text);
-    std::string token;
-    while (input >> token) {
+    if (s == nullptr) { err = "token list was empty"; return false; }
+    const char* p = s;
+    const char* const end = s + std::strlen(s);
+    out.reserve((size_t) (end - p) / 6 + 16);
+    auto is_sep = [](unsigned char c) {
+        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (p < end) {
+        while (p < end && is_sep((unsigned char) *p)) ++p;
+        if (p >= end) break;
+        const char* tok_start = p;
+        while (p < end && !is_sep((unsigned char) *p)) ++p;
         int32_t id = 0;
-        const auto parsed = std::from_chars(token.data(), token.data() + token.size(), id);
-        if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size() || id < 0) {
+        const auto parsed = std::from_chars(tok_start, p, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
             err = "invalid token id: expected an integer in [0, 2147483647]";
             out.clear();
             return false;
@@ -15602,6 +15618,33 @@ int main(int argc, char** argv) {
             int32_t *p0, *ps, *p1;
             ~ResPinFree() { if (p0) cudaFreeHost(p0); if (ps) cudaFreeHost(ps); if (p1) cudaFreeHost(p1); }
         } res_pin_free{res_pin0, res_pin_self, res_pin1};
+        // Sparse res_patch ring for apply_pending: patches only changed entries instead of 5x full-table H2D on small swaps.
+        // 4 ring slots ensure back-to-back apply_pending calls never overwrite in-flight mapped pairs on ver.stream().
+        constexpr size_t kApplyPatchMax = 128;
+        constexpr size_t kApplyPatchSlots = 4;
+        int32_t* apply_pairs = nullptr;
+        int32_t* apply_pairs_self = nullptr;
+        int32_t* apply_pairs_peer = nullptr;
+        size_t apply_patch_slot = 0;
+        std::vector<int32_t> adapt_evicted;
+#if !defined(STRATA_GPU_METAL)
+        if (res_bytes > 0 && d_res != nullptr) {
+            std::vector<int> ap_devs{-1};
+            if (tp1) ap_devs.push_back(tp1->dev);
+            for (auto& st : stages) ap_devs.push_back(st->dev);
+            const size_t ring_cap = kApplyPatchMax * kApplyPatchSlots;
+            apply_pairs = res_pairs_alloc(ring_cap, ap_devs);
+            if (apply_pairs != nullptr && (d_res_self != nullptr || (tp1 && tp1->d_res_peer != nullptr)))
+                apply_pairs_self = res_pairs_alloc(ring_cap, ap_devs);
+            if (apply_pairs != nullptr && tp1 && !tp1->host_res.empty() &&
+                (d_res_peer != nullptr || tp1->d_res != nullptr))
+                apply_pairs_peer = res_pairs_alloc(ring_cap, ap_devs);
+        }
+#endif
+        struct ApplyPatchFree {
+            int32_t *p0, *ps, *p1;
+            ~ApplyPatchFree() { if (p0) cudaFreeHost(p0); if (ps) cudaFreeHost(ps); if (p1) cudaFreeHost(p1); }
+        } apply_patch_free{apply_pairs, apply_pairs_self, apply_pairs_peer};
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload_ex = [&](bool async_streams) -> cudaError_t {   // the first error, every table tried
             cudaError_t r = cudaSuccess;
@@ -15673,6 +15716,7 @@ int main(int argc, char** argv) {
                 const cudaError_t e = res_put(st->d_res);
                 if (r == cudaSuccess) r = e;
             }
+            if (r == cudaSuccess) adapt_evicted.clear();
             return r;
         };
         auto res_upload = [&]() -> cudaError_t { return res_upload_ex(false); };
@@ -15712,6 +15756,27 @@ int main(int argc, char** argv) {
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
+            const bool check_res_env = std::getenv("STRATA_ADAPT_CHECKRES") != nullptr;
+            const bool sparse_ok = !check_res_env && !remote_opt && !pipe &&
+                                   !(o.batch > 0 && o.batch_groups > 1 && !stages.empty()) &&
+                                   apply_pairs != nullptr &&
+                                   (!(d_res_self != nullptr || (tp1 && tp1->d_res_peer != nullptr)) || apply_pairs_self != nullptr) &&
+                                   (!(tp1 && !tp1->host_res.empty() && (d_res_peer != nullptr || tp1->d_res != nullptr)) || apply_pairs_peer != nullptr);
+            std::vector<int32_t> patch_idx;
+            if (sparse_ok) {
+                const size_t est = adapt_evicted.size() + pending.size() +
+                                   (tp1_has ? tp1->adapt_pending.size() : 0) +
+                                   (drive.d.res_dirty ? drive.d.res_dirty_idx.size() : 0);
+                if (est > 0 && est <= kApplyPatchMax) {
+                    patch_idx.reserve(est);
+                    patch_idx.insert(patch_idx.end(), adapt_evicted.begin(), adapt_evicted.end());
+                    for (const auto& pr : pending) patch_idx.push_back(pr.first);
+                    if (tp1_has)
+                        for (const auto& pr : tp1->adapt_pending) patch_idx.push_back(pr.first);
+                    if (drive.d.res_dirty)
+                        patch_idx.insert(patch_idx.end(), drive.d.res_dirty_idx.begin(), drive.d.res_dirty_idx.end());
+                }
+            }
             if (tp1_has) {
                 for (const auto& [i, slot] : tp1->adapt_pending) {
                     tp1->host_res[(size_t) i] = slot;
@@ -15730,7 +15795,71 @@ int main(int argc, char** argv) {
             pending_age = 0;
             agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (STRATA_ADAPT_OVERLAP)
             aflipped = false;
-            if (res_upload_ex(std::getenv("STRATA_ADAPT_CHECKRES") == nullptr) == cudaSuccess) {   // stream-ordered upload before next ver.run()
+            cudaError_t up_r = cudaSuccess;
+            if (!patch_idx.empty()) {
+                std::sort(patch_idx.begin(), patch_idx.end());
+                patch_idx.erase(std::unique(patch_idx.begin(), patch_idx.end()), patch_idx.end());
+                const size_t off = (apply_patch_slot++ % kApplyPatchSlots) * (kApplyPatchMax * 2);
+                int32_t* p0 = apply_pairs + off;
+                int32_t* ps = apply_pairs_self ? (apply_pairs_self + off) : nullptr;
+                int32_t* pp = apply_pairs_peer ? (apply_pairs_peer + off) : nullptr;
+                const int np = (int) patch_idx.size();
+                if (tp1 && !tp1->host_res.empty()) {
+                    for (int k = 0; k < np; ++k) {
+                        const int32_t ix = patch_idx[(size_t) k];
+                        p0[2 * k] = ix;
+                        p0[2 * k + 1] = host_res[(size_t) ix] >= 0 ? host_res[(size_t) ix]
+                                      : (tp1->host_res[(size_t) ix] >= 0 ? 0 : -1);
+                    }
+                    if (ps != nullptr) {
+                        for (int k = 0; k < np; ++k) {
+                            const int32_t ix = patch_idx[(size_t) k];
+                            ps[2 * k] = ix;
+                            ps[2 * k + 1] = host_res[(size_t) ix];
+                        }
+                    }
+                    if (pp != nullptr) {
+                        for (int k = 0; k < np; ++k) {
+                            const int32_t ix = patch_idx[(size_t) k];
+                            pp[2 * k] = ix;
+                            pp[2 * k + 1] = tp1->host_res[(size_t) ix];
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                } else {
+                    res_patch_pairs(patch_idx, host_res, p0, kApplyPatchMax);
+                    if (ps != nullptr) res_patch_pairs(patch_idx, host_res, ps, kApplyPatchMax);
+                }
+                if (d_res != nullptr) {
+                    strata::kernels::res_patch(d_res, p0, np, ver.stream());
+                    up_r = cudaGetLastError();
+                }
+                if (d_res_self != nullptr && ps != nullptr && up_r == cudaSuccess) {
+                    strata::kernels::res_patch(d_res_self, ps, np, ver.stream());
+                    up_r = cudaGetLastError();
+                }
+                if (d_res_peer != nullptr && pp != nullptr && up_r == cudaSuccess) {
+                    strata::kernels::res_patch(d_res_peer, pp, np, ver.stream());
+                    up_r = cudaGetLastError();
+                }
+                if (tp1 && tp1->d_res != nullptr && pp != nullptr && up_r == cudaSuccess) {
+                    const strata::core::OnDevice on1(tp1->dev);
+                    strata::kernels::res_patch(tp1->d_res, pp, np, tp1->ver.stream());
+                    if (tp1->d_res_peer != nullptr && ps != nullptr)
+                        strata::kernels::res_patch(tp1->d_res_peer, ps, np, tp1->ver.stream());
+                    up_r = cudaGetLastError();
+                }
+                for (size_t k = 0; k < stages.size() && up_r == cudaSuccess; ++k) {
+                    const strata::core::OnDevice on(stages[k]->dev);
+                    strata::kernels::res_patch(stages[k]->d_res, p0, np, stages[k]->ver.stream());
+                    up_r = cudaGetLastError();
+                }
+                if (up_r != cudaSuccess) up_r = res_upload_ex(!check_res_env);
+            } else {
+                up_r = res_upload_ex(!check_res_env);
+            }
+            if (up_r == cudaSuccess) {   // stream-ordered patch/upload before next ver.run()
+                adapt_evicted.clear();
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
@@ -16030,6 +16159,9 @@ int main(int argc, char** argv) {
                 }
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
+            if (!swaps.empty()) {
+                for (const Swap& s : swaps) adapt_evicted.push_back((int32_t) (s.layer * g.n_expert + s.out));
+            }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
@@ -16072,7 +16204,7 @@ int main(int argc, char** argv) {
                                     src, srcp, drive.d.in_flight, drive.d.evict_sync, drive.d.res_dirty,
                                     drive.d.res_dirty_idx, nsw1,
                                     [&](int64_t l, int32_t e) { return helper_holds(l, e); },
-                                    tp2_balanced ? &tp1_pre_swaps : nullptr))
+                                    tp2_balanced ? &tp1_pre_swaps : nullptr, &adapt_evicted))
                     return false;
                 adapt_nswaps += nsw1;
                 if (tp1->comm.p2p_vmm()) {
@@ -16080,7 +16212,7 @@ int main(int argc, char** argv) {
                         &tp1->comm, xcache, host_res, adapt_stream, adapt_ev, pending,
                         tp1->dev, tp1->cache, tp1->host_res, tp1->adapt_stream, tp1->adapt_ev, tp1->adapt_pending,
                         drive.d.usage, g.n_layers, g.n_expert,
-                        drive.d.evict_sync, drive.d.res_dirty, drive.d.res_dirty_idx);
+                        drive.d.evict_sync, drive.d.res_dirty, drive.d.res_dirty_idx, &adapt_evicted);
                     adapt_nswaps += nreb;
                 }
             }
@@ -16989,6 +17121,8 @@ int main(int argc, char** argv) {
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        bool sfx_extra_synced = false;
+        std::vector<int32_t> rolling_sfx_last;
         // Persistent cross-request rolling suffix cache (zero GPU cost, strictly lossless; STRATA_SUFFIX_CACHE=0 disables).
         const bool rolling_sfx_on = [&] {
             const char* e = std::getenv("STRATA_SUFFIX_CACHE");
@@ -17032,9 +17166,11 @@ int main(int argc, char** argv) {
         static const bool draft_keep_off = std::getenv("STRATA_DRAFT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        const bool df2_cost_win = strata::spec::df2_cost_win_enabled();
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
-        policy.set_robust(spec_cost);
+        policy.set_robust(spec_cost || (use_df2 && df2_cost_win));
+        policy_idle.set_robust(spec_cost || (use_df2 && df2_cost_win));
         if (spec_cost && use_mtp) {
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
@@ -21119,6 +21255,10 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.set_sampling(req_sp.greedy ? 0.0f : req_sp.temperature, req_sp.seed);
+#endif
+            if (req_df2 && df2_cost_win) policy.set_df2_sampling(!req_sp.greedy);
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -21381,12 +21521,38 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
-                sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
-            }
-            if (o.lookup_chain > 0) {
-                extra_sources_reset();
-                for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+                // Incremental prefix check: skip 32 MiB reset + 200K rehash when sfx already holds an exact prefix of ids.
+                const auto& h = sfx.history();
+                bool prefix_ok = !h.empty() && h.size() <= ids.size();
+                if (prefix_ok) {
+                    for (size_t i = 0; i < h.size(); ++i) {
+                        if (h[i] != (int32_t) ids[i]) { prefix_ok = false; break; }
+                    }
+                }
+                const size_t start = prefix_ok ? h.size() : 0;
+                if (!prefix_ok) sfx.reset();
+                std::vector<int32_t> tail32;
+                if (start < ids.size()) {
+                    tail32.reserve(ids.size() - start);
+                    for (size_t i = start; i < ids.size(); ++i) tail32.push_back((int32_t) ids[i]);
+                    sfx.append(tail32.data(), tail32.size());
+                }
+                if (o.lookup_chain > 0) {
+                    if (prefix_ok && sfx_extra_synced) {
+                        if (!tail32.empty()) extra_sources_append(tail32.data(), tail32.size());
+                    } else {
+                        extra_sources_reset();
+                        if (start == 0) {
+                            if (!tail32.empty()) extra_sources_append(tail32.data(), tail32.size());
+                        } else {
+                            std::vector<int32_t> all32;
+                            all32.reserve(ids.size());
+                            for (int64_t t : ids) all32.push_back((int32_t) t);
+                            if (!all32.empty()) extra_sources_append(all32.data(), all32.size());
+                        }
+                    }
+                    sfx_extra_synced = true;
+                }
             }
             // This request's source planner: the live policy at its start, then only committed outcomes (no round
             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
@@ -22177,7 +22343,7 @@ int main(int argc, char** argv) {
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
                         ++produced_n;
-                        if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
+                        if (o.suffix_draft > 0) { sfx.append(outp[(size_t) i]); sfx_extra_synced = false; }
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
@@ -22332,7 +22498,7 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906))
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
@@ -22342,11 +22508,14 @@ int main(int argc, char** argv) {
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
+            bool sfx_cached = false;
+            int sfx_cached_k = 0, sfx_cached_match = 0;
             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
             auto defer_df2 = [&](int a_, bool ctx_done) -> bool {
                 if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
                 int ms = 0;
                 const int ks = propose_suffix(S_look - 1, sbuf.data(), ms);
+                sfx_cached = true; sfx_cached_k = ks; sfx_cached_match = ms;
                 if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, ms)) return false;
                 df2_deferred = true; dfr_ctx_done = ctx_done; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = win_outv[(size_t) a_];
                 return true;
@@ -22399,7 +22568,9 @@ int main(int argc, char** argv) {
                     const bool ctx_already = dfr_ctx_done;
                     dfr_ctx_done = false;
                     int md = 0;
-                    const int kd = propose_suffix(S_look - 1, sbuf.data(), md);
+                    const int kd = sfx_cached ? (md = sfx_cached_match, sfx_cached_k)
+                                              : propose_suffix(S_look - 1, sbuf.data(), md);
+                    sfx_cached = true; sfx_cached_k = kd; sfx_cached_match = md;
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
@@ -22433,22 +22604,39 @@ int main(int argc, char** argv) {
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        if (req_df2 && strata::spec::df2_cost_win_for(!req_sp.greedy) && !first_window)
+                            wr.df2_cost_rows = policy.choose_df2_window(dprob.data(), S_mtp, !req_sp.greedy);
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
-                        const int k = propose_suffix(S_look - 1, sbuf.data(), sfx_match);
+                        int k = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (sfx_cached) {
+                            k = sfx_cached_k;
+                            sfx_match = sfx_cached_match;
+                        } else {
+                            k = propose_suffix(S_look - 1, sbuf.data(), sfx_match);
+                            sfx_cached = true; sfx_cached_k = k; sfx_cached_match = sfx_match;
+                        }
+#else
+                        k = propose_suffix(S_look - 1, sbuf.data(), sfx_match);
+#endif
                         if (df2_trace != nullptr) {
                             tr_k = std::min(k, 16);
                             tr_match = sfx_match;
                             for (int i = 0; i < tr_k; ++i) tr_s[(size_t) i] = sbuf[(size_t) i];
                         }
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
-                        // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
+                        // chooses, and the lookup is taken without asking whether the drafter's first guess agrees
+#if defined(STRATA_HAVE_DFLASH2)
+                        const bool probabilistic = (use_mtp && !req_df2 && mtp.prob()) || (use_df2 && req_df2 && df2.prob_active());
+#else
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+#endif
+                        if (!dfr_lookup && k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
@@ -22465,7 +22653,7 @@ int main(int argc, char** argv) {
                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
-                        } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
+                        } else if (!dfr_lookup && k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
                             const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
@@ -22481,9 +22669,16 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
+                if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped); sbuf already populated from cache
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (!sfx_cached) {
+                        int tmp_m = 0;
+                        propose_suffix(S_look - 1, sbuf.data(), tmp_m);
+                    }
+#else
                     int tmp_m = 0;
                     propose_suffix(S_look - 1, sbuf.data(), tmp_m);
+#endif
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
@@ -22491,6 +22686,9 @@ int main(int argc, char** argv) {
                         T = t;
                     }
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                sfx_cached = false;
+#endif
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
@@ -22582,7 +22780,7 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_DF2_TREE_SAMPLED");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
-                if (tpick.fork == 0 && use_df2 && req_df2 && draft_on &&
+                if (tpick.fork == 0 && use_df2 && req_df2 && draft_on && !df2.prob_active() &&
                     (req_sp.greedy || df2_tree_sampled) && (hist_n == 0 || tree_pen_on || df2_tree_sampled) &&
                     req_bias.empty() && !from_sfx && !first_window &&
                     !merged && !gated_proposal && chain_n == 0 && !win_forced && fol == nullptr && !hold_on &&
@@ -22802,6 +23000,10 @@ int main(int argc, char** argv) {
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+#if defined(STRATA_HAVE_DFLASH2)
+                else if (use_df2 && req_df2 && df2.prob_active() && !from_sfx && !first_window && tpick.fork == 0 && T_mtp > 1)
+                    ver.set_spec_q(df2.spec_q(), T_mtp - 1);
+#endif
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 drive.d.tp2_dev_plan = ver.tp2_dev_plan_runtime();
@@ -23156,7 +23358,11 @@ int main(int argc, char** argv) {
                     std::fprintf(df2_trace, "\n");
                     tr_k = 0;
                 }
-                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) {
+                if (req_df2) {
+                    if (df2_cost_win && timed_round && !from_sfx && !win_forced && T_mtp > 1) {
+                        policy.observe_df2_probs(dwin_s.data(), std::min(T_mtp - 1, (int) dwin_s.size()), a_A, !req_sp.greedy);
+                    }
+                } else if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) {
                     policy.observe_probs(dwin_s.data(), T_mtp - 1, a_A);
                     if (tpick.fork > 0) {
                         if (a_A == tpick.parent) policy.observe_tree_b(dwin_s[(size_t) tpick.parent], tpick.b0_prob, b_won);
@@ -23547,14 +23753,32 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             if (rolling_sfx != nullptr && !sfx.history().empty()) {
                 // Skip <|image_pad|> (kImagePad = 248056) runs so multimodal vision prompts never pollute the rolling suffix cache.
+                // Commit ONLY the new delta slice relative to the previous committed turn so multi-turn chats never re-insert
+                // 200K prefix tokens and poison all 4 hash ways.
                 const auto& h = sfx.history();
-                if (req_imgs.empty()) {
-                    rolling_sfx->commit_turn(h.data(), h.size());
-                } else {
-                    std::vector<int32_t> clean;
+                std::vector<int32_t> clean;
+                const int32_t* src_p = h.data();
+                size_t src_n = h.size();
+                if (!req_imgs.empty()) {
                     clean.reserve(h.size());
                     for (int32_t tok : h) if ((int64_t) tok != kImagePad) clean.push_back(tok);
-                    if (!clean.empty()) rolling_sfx->commit_turn(clean.data(), clean.size());
+                    src_p = clean.data();
+                    src_n = clean.size();
+                }
+                if (src_n > 0) {
+                    size_t lcp = 0;
+                    const size_t lim = std::min(rolling_sfx_last.size(), src_n);
+                    while (lcp < lim && rolling_sfx_last[lcp] == src_p[lcp]) ++lcp;
+                    if (lcp == rolling_sfx_last.size()) {
+                        if (lcp < src_n) {
+                            rolling_sfx->commit_turn(src_p + lcp, src_n - lcp);
+                            rolling_sfx_last.insert(rolling_sfx_last.end(), src_p + lcp, src_p + src_n);
+                        }
+                    } else {
+                        const size_t start = lcp >= 4 ? lcp - 2 : 0;
+                        if (start < src_n) rolling_sfx->commit_turn(src_p + start, src_n - start);
+                        rolling_sfx_last.assign(src_p, src_p + src_n);
+                    }
                 }
             }
             static const int adapt_idle_swaps = [] {
@@ -24467,6 +24691,9 @@ int main(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) df2.set_sampling(sp.greedy ? 0.0f : sp.temperature, sp.seed);
+#endif
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -24855,7 +25082,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        policy.set_robust(spec_cost);
+        const bool df2_cost_win = strata::spec::df2_cost_win_enabled();
+        policy.set_robust(spec_cost || (spec_uses_df2 && df2_cost_win));
+        if (spec_uses_df2 && df2_cost_win) policy.set_df2_sampling(o.temperature > 0.0f);
         if (spec_cost && use_mtp) {
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
@@ -24913,7 +25142,7 @@ int main(int argc, char** argv) {
             }).detach();
         }
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906))
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
@@ -24922,6 +25151,8 @@ int main(int argc, char** argv) {
         int dfr_n = 0;
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
+        bool sfx_cached = false;
+        int sfx_cached_k = 0, sfx_cached_match = 0;
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_, const int32_t* toks_out) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -24930,7 +25161,9 @@ int main(int argc, char** argv) {
                 mtp_last_n = 0;
                 if (o.suffix_draft > 0 && !first_window) {   // a long suffix match: no draft now (spec/window_rule.hpp skip_draft_for_lookup); the next round decides
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
-                    if (strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) {
+                    const int ms = sfx.last_match();
+                    sfx_cached = true; sfx_cached_k = ks; sfx_cached_match = ms;
+                    if (strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, ms)) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                         return true;
                     }
@@ -24979,8 +25212,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
             if (df2_deferred) {   // the draft this round skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps, same rows)
                 df2_deferred = false;
-                const int kd = sfx.propose(o.spec - 1, sbuf.data());
-                const int md = sfx.last_match();
+                const int kd = sfx_cached ? sfx_cached_k : sfx.propose(o.spec - 1, sbuf.data());
+                const int md = sfx_cached ? sfx_cached_match : sfx.last_match();
+                sfx_cached = true; sfx_cached_k = kd; sfx_cached_match = md;
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
@@ -25016,17 +25250,30 @@ int main(int argc, char** argv) {
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                if (spec_uses_df2 && strata::spec::df2_cost_win_for(o.temperature > 0.0f) && !first_window)
+                    wr.df2_cost_rows = policy.choose_df2_window(dprob.data(), S_mtp, o.temperature > 0.0f);
                 T = strata::spec::choose_window(wr);
             }
             if (first_window) T = 1;
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
-            if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
-                sfx_match = sfx.last_match();
+            if (!dfr_lookup && o.suffix_draft > 0 && !first_window) {
+                int k = 0;
+                if (sfx_cached) {
+                    k = sfx_cached_k;
+                    sfx_match = sfx_cached_match;
+                } else {
+                    k = sfx.propose(o.spec - 1, sbuf.data());
+                    sfx_match = sfx.last_match();
+                    sfx_cached = true; sfx_cached_k = k; sfx_cached_match = sfx_match;
+                }
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
-                // lookup is taken without asking whether the MTP's first guess agrees
+                // lookup is taken without asking whether the drafter's first guess agrees
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool probabilistic = (use_mtp && !spec_uses_df2 && mtp.prob()) || (use_df2 && spec_uses_df2 && df2.prob_active());
+#else
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+#endif
                 if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
@@ -25034,8 +25281,8 @@ int main(int argc, char** argv) {
                 }
             }
             }
-            if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
-                sfx.propose(o.spec - 1, sbuf.data());
+            if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped); sbuf already populated from cache
+                if (!sfx_cached) sfx.propose(o.spec - 1, sbuf.data());
                 T = dfr_T; from_sfx = true; sfx_match = dfr_match;
             }
             // The window's rows sit at p .. p + T - 1, and past the context there is no cell to verify them in: near
@@ -25126,6 +25373,10 @@ int main(int argc, char** argv) {
             // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+#if defined(STRATA_HAVE_DFLASH2)
+            else if (use_df2 && spec_uses_df2 && df2.prob_active() && !from_sfx && !first_window && tpick.fork == 0 && T_mtp > 1 && o.spec_corrupt <= 0)
+                ver.set_spec_q(df2.spec_q(), T_mtp - 1);
+#endif
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
             const bool run_ok = tpick.fork > 0
                 ? ver.run_tree(T, tpick.fork, tpick.parent, window.data(), p, decode_pool_fn, &drive, outv.data(), err)
@@ -25216,6 +25467,7 @@ int main(int argc, char** argv) {
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
+            sfx_cached = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 const int32_t tok_i = win_outv[(size_t) i];
                 produced.push_back(tok_i);
@@ -25259,7 +25511,11 @@ int main(int argc, char** argv) {
                 t_cycle_ms[(size_t) T] += round_ms;
                 ++t_cycle_n[(size_t) T];
             }
-            if (spec_cost && use_mtp && timed_round && !from_sfx) {
+            if (spec_uses_df2) {
+                if (df2_cost_win && timed_round && !from_sfx && T_mtp > 1) {
+                    policy.observe_df2_probs(dwin.data(), std::min(T_mtp - 1, (int) dwin.size()), a_A, o.temperature > 0.0f);
+                }
+            } else if (spec_cost && use_mtp && timed_round && !from_sfx) {
                 policy.observe_probs(dwin.data(), T_mtp - 1, a_A);
                 if (tpick.fork > 0) {
                     if (a_A == tpick.parent) policy.observe_tree_b(dwin[(size_t) tpick.parent], tpick.b0_prob, b_won);

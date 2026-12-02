@@ -491,22 +491,102 @@ inline void kq256_k_tile(int type, const uint8_t* w, size_t row_bytes, int nb, c
 void kq256_rows_k(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                   int r0, int r1) {
     const int nb = n / QK_K;
-    if (nb <= 0 || nb > kSmallNbK || nt <= 0) return;
+    if (nb <= 0 || nb > kSmallNbK || nt <= 0 || r0 >= r1) return;
     // Phase 1A: L1-tiled outer row block (16 rows Q4_K = 23 KB <= 32 KB Zen2 L1d) x zero-spill 4-token inner strips.
-    // Streams each weight superblock from DDR4 ONCE for any nt (1..16+) with zero YMM spills; 100% bit-exact.
-    constexpr int kMaxStackT = 16;
+    // Streams each weight superblock from DDR4 ONCE for any nt (1..32+); 100% bit-exact.
+    constexpr int kMaxStackT = 32;
     constexpr int tile_rows = 16;
-    for (int tb = 0; tb < nt; tb += kMaxStackT) {
-        const int ntb = std::min(kMaxStackT, nt - tb);
-        __m128i q8s[kMaxStackT][kSmallNbK];
-        float yd[kMaxStackT][kSmallNbK];
-        precompute_q8s(act + tb, ntb, nb, q8s, yd);
+    __m128i q8s[kMaxStackT][kSmallNbK];
+    float yd[kMaxStackT][kSmallNbK];
+    if (nt <= kMaxStackT) {
+        precompute_q8s(act, nt, nb, q8s, yd);
         for (int rb = r0; rb < r1; rb += tile_rows) {
             const int rb1 = std::min(r1, rb + tile_rows);
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int m = std::min(4, nt - t0);
+                kq256_k_tile<false>(type, w, row_bytes, nb, act + t0, m, q8s + t0, yd + t0, out + t0, rb, rb1);
+            }
+        }
+        return;
+    }
+    for (int rb = r0; rb < r1; rb += tile_rows) {
+        const int rb1 = std::min(r1, rb + tile_rows);
+        for (int tb = 0; tb < nt; tb += kMaxStackT) {
+            const int ntb = std::min(kMaxStackT, nt - tb);
+            precompute_q8s(act + tb, ntb, nb, q8s, yd);
             for (int t0 = 0; t0 < ntb; t0 += 4) {
                 const int m = std::min(4, ntb - t0);
                 kq256_k_tile<false>(type, w, row_bytes, nb, act + tb + t0, m, q8s + t0, yd + t0, out + tb + t0, rb, rb1);
             }
+        }
+    }
+}
+
+inline void kq256_down_tile(int type, const uint8_t* w, size_t row_bytes, int nb, const void* const* act_tb, int ntb,
+                            const float yd[][kSmallNb32], const float ys[][kSmallNb32], float* const* out_tb,
+                            int rb, int rb1) {
+    float s[4];
+    const bool use_4r = (type != 7) && kq256_4r_on();
+    for (int t0 = 0; t0 < ntb; t0 += 4) {
+        const int m = std::min(4, ntb - t0);
+        int r = rb;
+        if (use_4r) {
+            if (m == 1) {
+                float s4[4];
+                for (; r + 4 <= rb1; r += 4) {
+                    q8_0_dot_4r_nt1((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
+                                    (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
+                                    (const block_q8_0*) (w + (size_t) (r + 2) * row_bytes),
+                                    (const block_q8_0*) (w + (size_t) (r + 3) * row_bytes),
+                                    nb, act_tb[t0], yd[t0], s4);
+                    for (int k = 0; k < 4; ++k) out_tb[t0][r + k] = s4[k];
+                }
+            } else if (m == 2) {
+                float s22[2][2];
+                for (; r + 2 <= rb1; r += 2) {
+                    q8_0_dot_2r_nt2((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
+                                    (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
+                                    nb, act_tb + t0, yd + t0, s22);
+                    out_tb[t0 + 0][r + 0] = s22[0][0]; out_tb[t0 + 1][r + 0] = s22[0][1];
+                    out_tb[t0 + 0][r + 1] = s22[1][0]; out_tb[t0 + 1][r + 1] = s22[1][1];
+                }
+            }
+        }
+        for (; r < rb1; ++r) {
+            const uint8_t* row = w + (size_t) r * row_bytes;
+            if (type == 7) {
+                const auto* x = (const block_q5_1*) row;
+                switch (m) {
+                    case 1: q5_1_dot<1>(x, nb, act_tb + t0, yd + t0, ys + t0, s); break;
+                    case 2: q5_1_dot<2>(x, nb, act_tb + t0, yd + t0, ys + t0, s); break;
+                    case 3: q5_1_dot<3>(x, nb, act_tb + t0, yd + t0, ys + t0, s); break;
+                    default: q5_1_dot<4>(x, nb, act_tb + t0, yd + t0, ys + t0, s); break;
+                }
+            } else {
+                const auto* x = (const block_q8_0*) row;
+                switch (m) {
+                    case 1: q8_0_dot<1>(x, nb, act_tb + t0, yd + t0, s); break;
+                    case 2: q8_0_dot<2>(x, nb, act_tb + t0, yd + t0, s); break;
+                    case 3: q8_0_dot<3>(x, nb, act_tb + t0, yd + t0, s); break;
+                    default: q8_0_dot<4>(x, nb, act_tb + t0, yd + t0, s); break;
+                }
+            }
+            for (int t = 0; t < m; ++t) out_tb[t0 + t][r] = s[t];
+        }
+    }
+}
+
+inline void precompute_down_scales(int type, const void* const* act_tb, int ntb, int nb,
+                                   float yd[][kSmallNb32], float ys[][kSmallNb32]) {
+    if (type == 7) {
+        for (int t = 0; t < ntb; ++t) {
+            const block_q8_1* y = (const block_q8_1*) act_tb[t];
+            for (int ib = 0; ib < nb; ++ib) half_pair(&y[ib], yd[t][ib], ys[t][ib]);
+        }
+    } else {
+        for (int t = 0; t < ntb; ++t) {
+            const block_q8_0* y = (const block_q8_0*) act_tb[t];
+            for (int ib = 0; ib < nb; ++ib) yd[t][ib] = h2f(y[ib].d);
         }
     }
 }
@@ -563,21 +643,41 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     const int nb = n / QK_K;
-    if (nb <= 0 || nb > kSmallNbK || nt <= 0) return;
-    constexpr int kMaxStackT = 16;
+    if (nb <= 0 || nb > kSmallNbK || nt <= 0 || r0 >= r1) return;
+    constexpr int kMaxStackT = 32;
     constexpr int tile_rows = 16;
-    for (int tb = 0; tb < nt; tb += kMaxStackT) {
-        const int ntb = std::min(kMaxStackT, nt - tb);
-        __m128i q8s[kMaxStackT][kSmallNbK];
-        float yd[kMaxStackT][kSmallNbK];
-        precompute_q8s(act + tb, ntb, nb, q8s, yd);
+    __m128i q8s[kMaxStackT][kSmallNbK];
+    float yd[kMaxStackT][kSmallNbK];
+    if (nt <= kMaxStackT) {
+        precompute_q8s(act, nt, nb, q8s, yd);
         for (int rb = r0; rb < r1; rb += tile_rows) {
             const int rb1 = std::min(r1, rb + tile_rows);
             // Gate tile (23 KB) stays hot in 32 KB L1d across all 4-token zero-spill strips, then Up tile + SwiGLU
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int m = std::min(4, nt - t0);
+                kq256_k_tile<false>(type, blob, gu_row, nb, act + t0, m, q8s + t0, yd + t0, ff + t0, rb, rb1);
+            }
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int m = std::min(4, nt - t0);
+                kq256_k_tile<true>(type, blob + up_off, gu_row, nb, act + t0, m, q8s + t0, yd + t0, ff + t0, rb, rb1);
+            }
+        }
+        return;
+    }
+    // Outer row-tile over inner token chunks: streams each 16-row Gate and Up tile from DDR4 ONCE for any nt > 32.
+    for (int rb = r0; rb < r1; rb += tile_rows) {
+        const int rb1 = std::min(r1, rb + tile_rows);
+        for (int tb = 0; tb < nt; tb += kMaxStackT) {
+            const int ntb = std::min(kMaxStackT, nt - tb);
+            precompute_q8s(act + tb, ntb, nb, q8s, yd);
             for (int t0 = 0; t0 < ntb; t0 += 4) {
                 const int m = std::min(4, ntb - t0);
                 kq256_k_tile<false>(type, blob, gu_row, nb, act + tb + t0, m, q8s + t0, yd + t0, ff + tb + t0, rb, rb1);
             }
+        }
+        for (int tb = 0; tb < nt; tb += kMaxStackT) {
+            const int ntb = std::min(kMaxStackT, nt - tb);
+            precompute_q8s(act + tb, ntb, nb, q8s, yd);
             for (int t0 = 0; t0 < ntb; t0 += 4) {
                 const int m = std::min(4, ntb - t0);
                 kq256_k_tile<true>(type, blob + up_off, gu_row, nb, act + tb + t0, m, q8s + t0, yd + t0, ff + tb + t0, rb, rb1);
@@ -593,76 +693,27 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     const int nb = n / 32;
-    if (nb <= 0 || nb > kSmallNb32 || nt <= 0) return;
+    if (nb <= 0 || nb > kSmallNb32 || nt <= 0 || r0 >= r1) return;
     // Phase 1A: 16 rows of Q5_1 (7.68 KB) or Q8_0 (10.9 KB) fit cleanly inside Zen2 32 KB L1d cache,
-    // so outer row-tile x inner 4-token zero-spill strips guarantee SINGLE DDR4 stream for any nt=1..16+.
-    constexpr int kMaxStackT = 16;
+    // so outer row-tile x inner 4-token zero-spill strips guarantee SINGLE DDR4 stream for any nt=1..32+.
+    constexpr int kMaxStackT = 32;
     constexpr int tile_rows = 16;
-    for (int tb = 0; tb < nt; tb += kMaxStackT) {
-        const int ntb = std::min(kMaxStackT, nt - tb);
-        float yd[kMaxStackT][kSmallNb32];
-        float ys[kMaxStackT][kSmallNb32];
-        if (type == 7) {
-            for (int t = 0; t < ntb; ++t) {
-                const block_q8_1* y = (const block_q8_1*) act[tb + t];
-                for (int ib = 0; ib < nb; ++ib) half_pair(&y[ib], yd[t][ib], ys[t][ib]);
-            }
-        } else {
-            for (int t = 0; t < ntb; ++t) {
-                const block_q8_0* y = (const block_q8_0*) act[tb + t];
-                for (int ib = 0; ib < nb; ++ib) yd[t][ib] = h2f(y[ib].d);
-            }
-        }
-        float s[4];
+    float yd[kMaxStackT][kSmallNb32];
+    float ys[kMaxStackT][kSmallNb32];
+    if (nt <= kMaxStackT) {
+        precompute_down_scales(type, act, nt, nb, yd, ys);
         for (int rb = r0; rb < r1; rb += tile_rows) {
             const int rb1 = std::min(r1, rb + tile_rows);
-            for (int t0 = 0; t0 < ntb; t0 += 4) {
-                const int m = std::min(4, ntb - t0);
-                int r = rb;
-                if (type != 7 && kq256_4r_on()) {
-                    if (m == 1) {
-                        float s4[4];
-                        for (; r + 4 <= rb1; r += 4) {
-                            q8_0_dot_4r_nt1((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
-                                            (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
-                                            (const block_q8_0*) (w + (size_t) (r + 2) * row_bytes),
-                                            (const block_q8_0*) (w + (size_t) (r + 3) * row_bytes),
-                                            nb, act[tb + t0], yd[t0], s4);
-                            for (int k = 0; k < 4; ++k) out[tb + t0][r + k] = s4[k];
-                        }
-                    } else if (m == 2) {
-                        float s22[2][2];
-                        for (; r + 2 <= rb1; r += 2) {
-                            q8_0_dot_2r_nt2((const block_q8_0*) (w + (size_t) (r + 0) * row_bytes),
-                                            (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes),
-                                            nb, act + tb + t0, yd + t0, s22);
-                            out[tb + t0 + 0][r + 0] = s22[0][0]; out[tb + t0 + 1][r + 0] = s22[0][1];
-                            out[tb + t0 + 0][r + 1] = s22[1][0]; out[tb + t0 + 1][r + 1] = s22[1][1];
-                        }
-                    }
-                }
-                for (; r < rb1; ++r) {
-                    const uint8_t* row = w + (size_t) r * row_bytes;
-                    if (type == 7) {
-                        const auto* x = (const block_q5_1*) row;
-                        switch (m) {
-                            case 1: q5_1_dot<1>(x, nb, act + tb + t0, yd + t0, ys + t0, s); break;
-                            case 2: q5_1_dot<2>(x, nb, act + tb + t0, yd + t0, ys + t0, s); break;
-                            case 3: q5_1_dot<3>(x, nb, act + tb + t0, yd + t0, ys + t0, s); break;
-                            default: q5_1_dot<4>(x, nb, act + tb + t0, yd + t0, ys + t0, s); break;
-                        }
-                    } else {
-                        const auto* x = (const block_q8_0*) row;
-                        switch (m) {
-                            case 1: q8_0_dot<1>(x, nb, act + tb + t0, yd + t0, s); break;
-                            case 2: q8_0_dot<2>(x, nb, act + tb + t0, yd + t0, s); break;
-                            case 3: q8_0_dot<3>(x, nb, act + tb + t0, yd + t0, s); break;
-                            default: q8_0_dot<4>(x, nb, act + tb + t0, yd + t0, s); break;
-                        }
-                    }
-                    for (int t = 0; t < m; ++t) out[tb + t0 + t][r] = s[t];
-                }
-            }
+            kq256_down_tile(type, w, row_bytes, nb, act, nt, yd, ys, out, rb, rb1);
+        }
+        return;
+    }
+    for (int rb = r0; rb < r1; rb += tile_rows) {
+        const int rb1 = std::min(r1, rb + tile_rows);
+        for (int tb = 0; tb < nt; tb += kMaxStackT) {
+            const int ntb = std::min(kMaxStackT, nt - tb);
+            precompute_down_scales(type, act + tb, ntb, nb, yd, ys);
+            kq256_down_tile(type, w, row_bytes, nb, act + tb, ntb, yd, ys, out + tb, rb, rb1);
         }
     }
 }

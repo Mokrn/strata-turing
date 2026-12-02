@@ -29,6 +29,7 @@
 namespace strata::kernels {
 namespace {
 
+constexpr int kTypeQ4_0 = 2;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeQ2_K = 10;
 constexpr int kTypeQ3_K = 11;
@@ -80,6 +81,12 @@ __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
     const uint32_t hi1 = __byte_perm(kIq4NlW2, kIq4NlW3, q4_bytes >> 16);
     const uint32_t t1 = __byte_perm(lo1, hi1, sel >> 16);
     return make_uint2(__byte_perm(t0, t1, 0x6420), __byte_perm(t0, t1, 0x7531));
+}
+
+// Fast 2-instruction per-byte (x - 32) for Q6_K unsigned 6-bit codes x in [0, 63]:
+// each byte x + 0x60 stays in [0x60, 0x9F] (zero cross-byte carry), and ^ 0x80 maps to signed int8 [-32, +31].
+__device__ __forceinline__ uint32_t sub32_bytes_u32(uint32_t x) {
+    return (x + 0x60606060u) ^ 0x80808080u;
 }
 
 // Expand 4 sign bits (low nibble of n) into per-byte 0x00 / 0xFF mask, then negate masked positive grid bytes.
@@ -205,7 +212,38 @@ __device__ __forceinline__ void eval_kchunk_tc(
     const int8_t* __restrict__ s_xq, const float* __restrict__ s_dx, const float* __restrict__ s_xs,
     int g, int tig, float (&acc)[NTILES][4], const uint32_t* __restrict__ s_grid = nullptr) {
 #if STRATA_DENSE_I8_SM80
-    if constexpr (GTYPE == kTypeQ8_0) {
+    if constexpr (GTYPE == kTypeQ4_0) {
+        for (int b = 0; b < nb_here; ++b) {
+            const uint8_t* blk0 = w0 + (size_t) (k_blk0 + b) * 18u;
+            const uint8_t* blk1 = w1 + (size_t) (k_blk0 + b) * 18u;
+            const float dw0 = v0 ? ld_fp16_b2(blk0) : 0.0f;
+            const float dw1 = v1 ? ld_fp16_b2(blk1) : 0.0f;
+            const float m0 = -8.0f * dw0;
+            const float m1 = -8.0f * dw1;
+            const uint32_t raw0 = v0 ? ld32_b2(blk0 + 2 + tig * 4) : 0u;
+            const uint32_t raw1 = v1 ? ld32_b2(blk1 + 2 + tig * 4) : 0u;
+            const uint32_t a0 = raw0 & 0x0F0F0F0Fu;
+            const uint32_t a2 = (raw0 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t a1 = raw1 & 0x0F0F0F0Fu;
+            const uint32_t a3 = (raw1 >> 4) & 0x0F0F0F0Fu;
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * s_dx[t0 * 8 + b], (float) d[0], fmaf(m0, s_xs[t0 * 8 + b], acc[nt][0]));
+                acc[nt][1] = fmaf(dw0 * s_dx[t1 * 8 + b], (float) d[1], fmaf(m0, s_xs[t1 * 8 + b], acc[nt][1]));
+                acc[nt][2] = fmaf(dw1 * s_dx[t0 * 8 + b], (float) d[2], fmaf(m1, s_xs[t0 * 8 + b], acc[nt][2]));
+                acc[nt][3] = fmaf(dw1 * s_dx[t1 * 8 + b], (float) d[3], fmaf(m1, s_xs[t1 * 8 + b], acc[nt][3]));
+            }
+        }
+    } else if constexpr (GTYPE == kTypeQ8_0) {
         for (int b = 0; b < nb_here; ++b) {
             const uint8_t* blk0 = w0 + (size_t) (k_blk0 + b) * 34u;
             const uint8_t* blk1 = w1 + (size_t) (k_blk0 + b) * 34u;
@@ -646,6 +684,7 @@ __device__ __forceinline__ void eval_kchunk_tc(
 
 __device__ __forceinline__ size_t row_bytes_of(int ggml_type, int n_in) {
     switch (ggml_type) {
+        case kTypeQ4_0: return (size_t) (n_in / 32) * 18u;
         case kTypeQ8_0: return (size_t) (n_in / 32) * 34u;
         case kTypeQ2_K: return (size_t) (n_in / 256) * 84u;
         case kTypeQ3_K: return (size_t) (n_in / 256) * 110u;
@@ -663,7 +702,8 @@ __device__ __forceinline__ size_t row_bytes_of(int ggml_type, int n_in) {
 // Byte count of one K<=256 chunk for a single weight row, padded up to a multiple of 4 bytes.
 template <int GTYPE>
 __device__ __host__ constexpr int chunk_u32_of() {
-    if constexpr (GTYPE == kTypeQ8_0) return 68;         // 8 * 34 = 272 B
+    if constexpr (GTYPE == kTypeQ4_0) return 36;         // 8 * 18 = 144 B
+    else if constexpr (GTYPE == kTypeQ8_0) return 68;    // 8 * 34 = 272 B
     else if constexpr (GTYPE == kTypeQ2_K) return 21;    // 84 B
     else if constexpr (GTYPE == kTypeQ3_K) return 28;    // 110 B -> 112 B
     else if constexpr (GTYPE == kTypeQ4_K) return 36;    // 144 B
@@ -677,7 +717,8 @@ __device__ __host__ constexpr int chunk_u32_of() {
 
 template <int GTYPE>
 __device__ __host__ constexpr size_t chunk_bytes_of() {
-    if constexpr (GTYPE == kTypeQ8_0) return 272u;
+    if constexpr (GTYPE == kTypeQ4_0) return 144u;
+    else if constexpr (GTYPE == kTypeQ8_0) return 272u;
     else if constexpr (GTYPE == kTypeQ2_K) return 84u;
     else if constexpr (GTYPE == kTypeQ3_K) return 110u;
     else if constexpr (GTYPE == kTypeQ4_K) return 144u;
@@ -697,14 +738,14 @@ __device__ __forceinline__ void stage_dense_rows16(
     constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
     const size_t blk_off = (GTYPE == kTypeQ8_0)
                                ? (size_t) k_blk0 * 34u
-                               : (size_t) (k_blk0 >> 3) * (GTYPE == kTypeQ4_K ? 144u :
-                                                           GTYPE == kTypeQ5_K ? 176u :
-                                                           GTYPE == kTypeQ6_K ? 210u : 136u);
+                               : (GTYPE == kTypeQ4_0 || GTYPE == kTypeIQ4_NL)
+                                     ? (size_t) k_blk0 * 18u
+                                     : (size_t) (k_blk0 >> 3) * chunk_bytes_of<GTYPE>();
     const int n_bytes = (GTYPE == kTypeQ8_0)
                             ? nb_here * 34
-                            : (GTYPE == kTypeQ4_K ? 144 :
-                               GTYPE == kTypeQ5_K ? 176 :
-                               GTYPE == kTypeQ6_K ? 210 : 136);
+                            : (GTYPE == kTypeQ4_0 || GTYPE == kTypeIQ4_NL)
+                                  ? nb_here * 18
+                                  : (int) chunk_bytes_of<GTYPE>();
     const int full_u32 = n_bytes >> 2;
     const bool has_tail2 = (n_bytes & 2) != 0;
 
@@ -751,7 +792,38 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
     const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[g]);
     const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
 
-    if constexpr (GTYPE == kTypeQ8_0) {
+    if constexpr (GTYPE == kTypeQ4_0) {
+        for (int b = 0; b < nb_here; ++b) {
+            const uint8_t* p0 = blk0 + b * 18;
+            const uint8_t* p1 = blk1 + b * 18;
+            const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+            const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+            const float m0 = -8.0f * dw0;
+            const float m1 = -8.0f * dw1;
+            const uint32_t raw0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+            const uint32_t raw1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+            const uint32_t a0 = raw0 & 0x0F0F0F0Fu;
+            const uint32_t a2 = (raw0 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t a1 = raw1 & 0x0F0F0F0Fu;
+            const uint32_t a3 = (raw1 >> 4) & 0x0F0F0F0Fu;
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * s_dx[t0 * 8 + b], (float) d[0], fmaf(m0, s_xs[t0 * 8 + b], acc[nt][0]));
+                acc[nt][1] = fmaf(dw0 * s_dx[t1 * 8 + b], (float) d[1], fmaf(m0, s_xs[t1 * 8 + b], acc[nt][1]));
+                acc[nt][2] = fmaf(dw1 * s_dx[t0 * 8 + b], (float) d[2], fmaf(m1, s_xs[t0 * 8 + b], acc[nt][2]));
+                acc[nt][3] = fmaf(dw1 * s_dx[t1 * 8 + b], (float) d[3], fmaf(m1, s_xs[t1 * 8 + b], acc[nt][3]));
+            }
+        }
+    } else if constexpr (GTYPE == kTypeQ8_0) {
         for (int b = 0; b < nb_here; ++b) {
             const uint8_t* p0 = blk0 + b * 34;
             const uint8_t* p1 = blk1 + b * 34;
@@ -1008,7 +1080,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const size_t rbytes = row_bytes_of(GTYPE, n_in);
     constexpr size_t kChunkBytes = chunk_bytes_of<GTYPE>();
     constexpr int kXsMul = (GTYPE == kTypeQ2_K) ? 2 : 1;
-    constexpr bool kNeedXs = (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K);
+    constexpr bool kNeedXs = (GTYPE == kTypeQ4_0 || GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K);
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
@@ -1029,11 +1101,11 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
         const int nb_here = min(8, nb32 - k_blk0);
         const int n_bytes = (GTYPE == kTypeQ8_0) ? (nb_here * 34) :
-                            (GTYPE == kTypeIQ4_NL) ? (nb_here * 18) : (int) kChunkBytes;
+                            (GTYPE == kTypeQ4_0 || GTYPE == kTypeIQ4_NL) ? (nb_here * 18) : (int) kChunkBytes;
         const int full_u32 = n_bytes >> 2;
         const bool has_tail2 = (n_bytes & 2) != 0;
         const size_t blk_off = (GTYPE == kTypeQ8_0) ? ((size_t) k_blk0 * 34u) :
-                               (GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
+                               (GTYPE == kTypeQ4_0 || GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
                                ((size_t) (k_blk0 >> 3) * kChunkBytes);
 
         // 256 threads load <= 128 activation blocks (at most 1 block per 2 threads -> 1 cycle!).
@@ -1042,12 +1114,14 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
             const int b = tid & 7;
             if (t < T && b < nb_here) {
                 const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
-                const float dx = __low2float(blk.ds);
-                s_dx[tid] = dx;
+                const float2 ds = __half22float2(blk.ds);
+                s_dx[tid] = ds.x;
                 const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
                 const uint32_t x0 = src32[0], x1 = src32[1], x2 = src32[2], x3 = src32[3];
                 const uint32_t x4 = src32[4], x5 = src32[5], x6 = src32[6], x7 = src32[7];
-                if constexpr (kNeedXs) {
+                if constexpr (GTYPE == kTypeQ4_0) {
+                    s_xs[tid] = ds.y;
+                } else if constexpr (kNeedXs) {
                     int qsum0 = __dp4a(0x01010101, (int) x0, 0);
                     qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
                     qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
@@ -1057,10 +1131,10 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                     qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
                     qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
                     if constexpr (GTYPE == kTypeQ2_K) {
-                        s_xs[tid * 2 + 0] = dx * (float) qsum0;
-                        s_xs[tid * 2 + 1] = dx * (float) qsum1;
+                        s_xs[tid * 2 + 0] = ds.x * (float) qsum0;
+                        s_xs[tid * 2 + 1] = ds.x * (float) qsum1;
                     } else {
-                        s_xs[tid] = dx * (float) (qsum0 + qsum1);
+                        s_xs[tid] = ds.x * (float) (qsum0 + qsum1);
                     }
                 }
                 uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
@@ -1110,7 +1184,34 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
         // Each warp w (0..7) evaluates ONLY sub-block b = warp (32 elements)!
         const int b = warp;
         if (b < nb_here) {
-            if constexpr (GTYPE == kTypeQ8_0) {
+            if constexpr (GTYPE == kTypeQ4_0) {
+                const uint8_t* p0 = blk0 + b * 18;
+                const uint8_t* p1 = blk1 + b * 18;
+                const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+                const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+                const float m0 = -8.0f * dw0;
+                const float m1 = -8.0f * dw1;
+                const uint32_t raw0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+                const uint32_t raw1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+                const uint32_t a0 = raw0 & 0x0F0F0F0Fu;
+                const uint32_t a2 = (raw0 >> 4) & 0x0F0F0F0Fu;
+                const uint32_t a1 = raw1 & 0x0F0F0F0Fu;
+                const uint32_t a3 = (raw1 >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[nt][0] = fmaf(dw0 * s_dx[t0 * 8 + b], (float) d[0], fmaf(m0, s_xs[t0 * 8 + b], acc[nt][0]));
+                    acc[nt][1] = fmaf(dw0 * s_dx[t1 * 8 + b], (float) d[1], fmaf(m0, s_xs[t1 * 8 + b], acc[nt][1]));
+                    acc[nt][2] = fmaf(dw1 * s_dx[t0 * 8 + b], (float) d[2], fmaf(m1, s_xs[t0 * 8 + b], acc[nt][2]));
+                    acc[nt][3] = fmaf(dw1 * s_dx[t1 * 8 + b], (float) d[3], fmaf(m1, s_xs[t1 * 8 + b], acc[nt][3]));
+                }
+            } else if constexpr (GTYPE == kTypeQ8_0) {
                 const uint8_t* p0 = blk0 + b * 34;
                 const uint8_t* p1 = blk1 + b * 34;
                 const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
@@ -1452,6 +1553,10 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr) : "memory");
 }
+__device__ __forceinline__ void cp_async_cg_16_sz(void* smem_ptr, const void* glob_ptr, int src_size) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(glob_ptr), "r"(src_size) : "memory");
+}
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -1460,18 +1565,28 @@ __device__ __forceinline__ void cp_async_wait_0() {
 }
 #endif
 
-// ---- Ampere sm_80+ 2-Stage cp.async.cg Double-Buffered INT8 Tensor Core Decode Kernel (Q4_K / Q5_K) ----
-// Overlaps GDDR6X 128-bit cp.async weight DMA for K-chunk (k+1) with mma.sync.m16n8k32 compute on K-chunk (k),
-// halving __syncthreads() barriers (2 -> 1 per K-chunk) while using only ~8 KB smem (preserving full L1 cache).
+// ---- Ampere sm_80+ 2-Stage cp.async.cg Double-Buffered INT8 Tensor Core Decode Kernel ----
+// Supports Q4_0(2), Q4_K(12), Q5_K(13), Q6_K(14), IQ3_S(21), IQ4_XS(23).
+// Overlaps GDDR6X 128-bit cp.async.cg weight DMA for K-chunk (k+1) with mma.sync.m16n8k32 / m16n8k16 compute on
+// K-chunk (k), halving __syncthreads() barriers (2 -> 1 per K-chunk). For 2B/8B-aligned chunks (Q6_K/IQ3_S/IQ4_XS),
+// rounds global source down to 16B and bounds the final vector with cp.async.cg src-size (0 OOB, 0 spills, 1 cycle/warp).
 template <int GTYPE, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K, "cpasync decode kernel supports 16B-aligned Q4_K and Q5_K");
+    static_assert(GTYPE == kTypeQ4_0 || GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K ||
+                  GTYPE == kTypeQ6_K || GTYPE == kTypeIQ3_S || GTYPE == kTypeIQ4_XS,
+                  "cpasync decode kernel supports Q4_0, Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS");
     constexpr int MAX_T = NTILES * 8;
-    constexpr int kChunkBytes = (GTYPE == kTypeQ4_K) ? 144 : 176;
-    constexpr int kVec16 = kChunkBytes / 16;   // 9 for Q4_K, 11 for Q5_K
+    constexpr int kChunkBytes = (int) chunk_bytes_of<GTYPE>();
+    constexpr bool kAligned16 = (kChunkBytes % 16) == 0;
+    constexpr int kMaxMis = kAligned16 ? 0 : ((kChunkBytes % 8 == 0) ? 8 : 14);
+    constexpr int kVec16 = (kMaxMis + kChunkBytes + 15) / 16;   // Q4_0/Q4_K/IQ4_XS: 9, Q5_K: 11, IQ3_S: 8, Q6_K: 14
+    static_assert(kVec16 * 2 <= 32, "2 rows per warp must issue in a single 32-lane cycle");
+    constexpr int kSmemStride = kVec16 * 16;
+    constexpr bool kNeedXs = (GTYPE == kTypeQ4_0 || GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K);
+
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1488,51 +1603,76 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_cpasync_kernel(
     const int n_chunks = nb32 >> 3;   // n_in / 256
     const size_t rbytes = (size_t) n_chunks * (size_t) kChunkBytes;
 
-    __shared__ alignas(16) uint8_t s_w[2][16][kChunkBytes];
-    __shared__ alignas(16) int8_t s_xq[2][MAX_T * 256];
-    __shared__ float s_dx[2][MAX_T * 8];
-    __shared__ float s_xs[2][MAX_T * 8];
+    union SmemBuf {
+        struct {
+            uint8_t w[2][16][kSmemStride];
+            int8_t xq[2][MAX_T * 256];
+            float dx[2][MAX_T * 8];
+            float xs[2][kNeedXs ? (MAX_T * 8) : 1];
+        } pipe;
+        float red[8][MAX_T][16];
+    };
+    __shared__ alignas(16) SmemBuf smem;
+    __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
+    if constexpr (GTYPE == kTypeIQ3_S) {
+        stage_type_grid<GTYPE>(s_grid, tid, 256);
+    }
 
     auto issue_stage = [&](int stg, int ck) {
         const int k_blk0 = ck << 3;
         const size_t blk_off = (size_t) ck * (size_t) kChunkBytes;
-        // 1. Issue 128-bit cp.async.cg for 16 weight rows (2 rows/warp -> 18 or 22 threads active out of 32, 1 cycle!)
+        // 1. Issue 128-bit cp.async.cg for 16 weight rows (2 rows/warp -> 16..28 active lanes out of 32, 1 cycle!)
         if (lane < kVec16 * 2) {
             const int rr = (lane >= kVec16) ? 1 : 0;
             const int v = rr ? (lane - kVec16) : lane;
             const int lr = warp * 2 + rr;
             if (r_base + lr < n_out) {
-                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off + v * 16;
-                cp_async_cg_16(&s_w[stg][lr][v * 16], p);
+                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
+                if constexpr (kAligned16) {
+                    cp_async_cg_16(&smem.pipe.w[stg][lr][v * 16], p + v * 16);
+                } else {
+                    const int mis = (int) (((uintptr_t) p) & 15u);
+                    const uint8_t* p_al = p - mis;
+                    const int rem = mis + kChunkBytes - v * 16;
+                    if (rem >= 16) {
+                        cp_async_cg_16(&smem.pipe.w[stg][lr][v * 16], p_al + v * 16);
+                    } else if (rem > 0) {
+                        cp_async_cg_16_sz(&smem.pipe.w[stg][lr][v * 16], p_al + v * 16, rem);
+                    }
+                }
             }
         }
         // 2. Stage activation Q8_1 blocks into stage `stg`
         if (tid < MAX_T * 8) {
             const int t = tid >> 3;
-            const int b = tid & 7;
+            const int b_act = tid & 7;
             if (t < T) {
-                const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
-                const float dx = __low2float(blk.ds);
-                s_dx[stg][tid] = dx;
+                const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b_act];
+                const float2 ds = __half22float2(blk.ds);
+                smem.pipe.dx[stg][tid] = ds.x;
                 const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
                 const uint32_t x0 = src32[0], x1 = src32[1], x2 = src32[2], x3 = src32[3];
                 const uint32_t x4 = src32[4], x5 = src32[5], x6 = src32[6], x7 = src32[7];
-                int qsum = __dp4a(0x01010101, (int) x0, 0);
-                qsum = __dp4a(0x01010101, (int) x1, qsum);
-                qsum = __dp4a(0x01010101, (int) x2, qsum);
-                qsum = __dp4a(0x01010101, (int) x3, qsum);
-                qsum = __dp4a(0x01010101, (int) x4, qsum);
-                qsum = __dp4a(0x01010101, (int) x5, qsum);
-                qsum = __dp4a(0x01010101, (int) x6, qsum);
-                qsum = __dp4a(0x01010101, (int) x7, qsum);
-                s_xs[stg][tid] = dx * (float) qsum;
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq[stg] + tid * 32);
+                if constexpr (GTYPE == kTypeQ4_0) {
+                    smem.pipe.xs[stg][tid] = ds.y;
+                } else if constexpr (kNeedXs) {
+                    int qsum0 = __dp4a(0x01010101, (int) x0, 0);
+                    qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x3, qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) x4, 0);
+                    qsum1 = __dp4a(0x01010101, (int) x5, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
+                    smem.pipe.xs[stg][tid] = ds.x * (float) (qsum0 + qsum1);
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(smem.pipe.xq[stg] + tid * 32);
                 dst4[0] = make_uint4(x0, x1, x2, x3);
                 dst4[1] = make_uint4(x4, x5, x6, x7);
             } else {
-                s_dx[stg][tid] = 0.0f;
-                s_xs[stg][tid] = 0.0f;
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq[stg] + tid * 32);
+                smem.pipe.dx[stg][tid] = 0.0f;
+                if constexpr (kNeedXs) smem.pipe.xs[stg][tid] = 0.0f;
+                uint4* dst4 = reinterpret_cast<uint4*>(smem.pipe.xq[stg] + tid * 32);
                 dst4[0] = make_uint4(0u, 0u, 0u, 0u);
                 dst4[1] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -1553,61 +1693,193 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_cpasync_kernel(
     }
 
     const int b = warp;
-    const int j = b >> 1, hi = b & 1;
+    const uint32_t r0_mod16 = kAligned16 ? 0u : (((uint32_t) r0 * (uint32_t) rbytes) & 15u);
+    const uint32_t r1_mod16 = kAligned16 ? 0u : (((uint32_t) r1 * (uint32_t) rbytes) & 15u);
 
     for (int ck = 0; ck < n_chunks; ++ck) {
         const int cur = ck & 1;
         const int nxt = cur ^ 1;
         if (ck + 1 < n_chunks) issue_stage(nxt, ck + 1);
 
-        const uint8_t* blk0 = s_w[cur][g];
-        const uint8_t* blk1 = s_w[cur][8 + g];
-        const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
-        const half2 dm1 = v1 ? *reinterpret_cast<const half2*>(blk1) : __floats2half2_rn(0.0f, 0.0f);
-        float s0 = 0.0f, mn0 = 0.0f, s1 = 0.0f, mn1 = 0.0f;
-        if (v0) decode_k4_scale_min(blk0 + 4, b, s0, mn0);
-        if (v1) decode_k4_scale_min(blk1 + 4, b, s1, mn1);
-        const float ds0 = __low2float(dm0) * s0, ms0 = __high2float(dm0) * mn0;
-        const float ds1 = __low2float(dm1) * s1, ms1 = __high2float(dm1) * mn1;
+        const int mis0 = kAligned16 ? 0 : (int) ((r0_mod16 + (uint32_t) ck * (uint32_t) kChunkBytes) & 15u);
+        const int mis1 = kAligned16 ? 0 : (int) ((r1_mod16 + (uint32_t) ck * (uint32_t) kChunkBytes) & 15u);
+        const uint8_t* blk0 = smem.pipe.w[cur][g] + mis0;
+        const uint8_t* blk1 = smem.pipe.w[cur][8 + g] + mis1;
 
-        uint32_t a0, a1, a2, a3;
-        if constexpr (GTYPE == kTypeQ4_K) {
-            const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + 32 * j + tig * 4) : 0u;
-            const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + 32 * j + 16 + tig * 4) : 0u;
-            const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + 32 * j + tig * 4) : 0u;
-            const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + 32 * j + 16 + tig * 4) : 0u;
-            a0 = hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu);
-            a2 = hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu);
-            a1 = hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu);
-            a3 = hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu);
-        } else {
-            const uint32_t qh0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + tig * 4) : 0u;
-            const uint32_t qh0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 32 + tig * 4) : 0u;
-            const uint32_t qh1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + tig * 4) : 0u;
-            const uint32_t qh1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 32 + tig * 4) : 0u;
-            const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + tig * 4) : 0u;
-            const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + 16 + tig * 4) : 0u;
-            const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + tig * 4) : 0u;
-            const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + 16 + tig * 4) : 0u;
-            a0 = (hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu)) | (((qh0_lo >> b) & 0x01010101u) << 4);
-            a2 = (hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu)) | (((qh0_hi >> b) & 0x01010101u) << 4);
-            a1 = (hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu)) | (((qh1_lo >> b) & 0x01010101u) << 4);
-            a3 = (hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu)) | (((qh1_hi >> b) & 0x01010101u) << 4);
-        }
+        if constexpr (GTYPE == kTypeQ4_0) {
+            const uint8_t* p0 = blk0 + b * 18;
+            const uint8_t* p1 = blk1 + b * 18;
+            const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+            const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+            const float m0 = -8.0f * dw0;
+            const float m1 = -8.0f * dw1;
+            const uint32_t raw0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+            const uint32_t raw1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+            const uint32_t a0 = raw0 & 0x0F0F0F0Fu;
+            const uint32_t a2 = (raw0 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t a1 = raw1 & 0x0F0F0F0Fu;
+            const uint32_t a3 = (raw1 >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[0], fmaf(m0, smem.pipe.xs[cur][t0 * 8 + b], acc[nt][0]));
+                acc[nt][1] = fmaf(dw0 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[1], fmaf(m0, smem.pipe.xs[cur][t1 * 8 + b], acc[nt][1]));
+                acc[nt][2] = fmaf(dw1 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[2], fmaf(m1, smem.pipe.xs[cur][t0 * 8 + b], acc[nt][2]));
+                acc[nt][3] = fmaf(dw1 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[3], fmaf(m1, smem.pipe.xs[cur][t1 * 8 + b], acc[nt][3]));
+            }
+        } else if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
+            const int j = b >> 1, hi = b & 1;
+            const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
+            const half2 dm1 = v1 ? *reinterpret_cast<const half2*>(blk1) : __floats2half2_rn(0.0f, 0.0f);
+            float s0 = 0.0f, mn0 = 0.0f, s1 = 0.0f, mn1 = 0.0f;
+            if (v0) decode_k4_scale_min(blk0 + 4, b, s0, mn0);
+            if (v1) decode_k4_scale_min(blk1 + 4, b, s1, mn1);
+            const float ds0 = __low2float(dm0) * s0, ms0 = __high2float(dm0) * mn0;
+            const float ds1 = __low2float(dm1) * s1, ms1 = __high2float(dm1) * mn1;
+
+            uint32_t a0, a1, a2, a3;
+            if constexpr (GTYPE == kTypeQ4_K) {
+                const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + 32 * j + 16 + tig * 4) : 0u;
+                const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + 32 * j + 16 + tig * 4) : 0u;
+                a0 = hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu);
+                a2 = hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu);
+                a1 = hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu);
+                a3 = hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu);
+            } else {
+                const uint32_t qh0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + tig * 4) : 0u;
+                const uint32_t qh0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 32 + tig * 4) : 0u;
+                const uint32_t qh1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + tig * 4) : 0u;
+                const uint32_t qh1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 32 + tig * 4) : 0u;
+                const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                a0 = (hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu)) | (((qh0_lo >> b) & 0x01010101u) << 4);
+                a2 = (hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu)) | (((qh0_hi >> b) & 0x01010101u) << 4);
+                a1 = (hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu)) | (((qh1_lo >> b) & 0x01010101u) << 4);
+                a3 = (hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu)) | (((qh1_hi >> b) & 0x01010101u) << 4);
+            }
 
 #pragma unroll
-        for (int nt = 0; nt < NTILES; ++nt) {
-            const int tg = nt * 8 + g;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq[cur] + (tg * 8 + b) * 32 + tig * 4);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq[cur] + (tg * 8 + b) * 32 + 16 + tig * 4);
-            int32_t d[4] = {0, 0, 0, 0};
-            mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
-            const int t0 = nt * 8 + 2 * tig;
-            const int t1 = t0 + 1;
-            acc[nt][0] = fmaf(ds0 * s_dx[cur][t0 * 8 + b], (float) d[0], fmaf(-ms0, s_xs[cur][t0 * 8 + b], acc[nt][0]));
-            acc[nt][1] = fmaf(ds0 * s_dx[cur][t1 * 8 + b], (float) d[1], fmaf(-ms0, s_xs[cur][t1 * 8 + b], acc[nt][1]));
-            acc[nt][2] = fmaf(ds1 * s_dx[cur][t0 * 8 + b], (float) d[2], fmaf(-ms1, s_xs[cur][t0 * 8 + b], acc[nt][2]));
-            acc[nt][3] = fmaf(ds1 * s_dx[cur][t1 * 8 + b], (float) d[3], fmaf(-ms1, s_xs[cur][t1 * 8 + b], acc[nt][3]));
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(ds0 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[0], fmaf(-ms0, smem.pipe.xs[cur][t0 * 8 + b], acc[nt][0]));
+                acc[nt][1] = fmaf(ds0 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[1], fmaf(-ms0, smem.pipe.xs[cur][t1 * 8 + b], acc[nt][1]));
+                acc[nt][2] = fmaf(ds1 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[2], fmaf(-ms1, smem.pipe.xs[cur][t0 * 8 + b], acc[nt][2]));
+                acc[nt][3] = fmaf(ds1 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[3], fmaf(-ms1, smem.pipe.xs[cur][t1 * 8 + b], acc[nt][3]));
+            }
+        } else if constexpr (GTYPE == kTypeQ6_K) {
+            const float d0_all = v0 ? smem_ld_fp16_b2(blk0 + 208) : 0.0f;
+            const float d1_all = v1 ? smem_ld_fp16_b2(blk1 + 208) : 0.0f;
+            const int8_t* sc0_p = reinterpret_cast<const int8_t*>(blk0 + 192);
+            const int8_t* sc1_p = reinterpret_cast<const int8_t*>(blk1 + 192);
+            const int n = b >> 2;
+            const int qid = b & 3;
+            const int ql_off = 64 * n + ((qid & 1) ? 32 : 0);
+#pragma unroll
+            for (int half16 = 0; half16 < 2; ++half16) {
+                const int l0 = half16 * 16;
+                const int sub = 2 * b + half16;
+                const float dw0 = v0 ? (d0_all * (float) sc0_p[sub]) : 0.0f;
+                const float dw1 = v1 ? (d1_all * (float) sc1_p[sub]) : 0.0f;
+                const uint32_t qh0 = v0 ? smem_ld32_b2(blk0 + 128 + 32 * n + l0 + tig * 4) : 0u;
+                const uint32_t qh1 = v1 ? smem_ld32_b2(blk1 + 128 + 32 * n + l0 + tig * 4) : 0u;
+                const uint32_t src0 = v0 ? smem_ld32_b2(blk0 + ql_off + l0 + tig * 4) : 0u;
+                const uint32_t src1 = v1 ? smem_ld32_b2(blk1 + ql_off + l0 + tig * 4) : 0u;
+                const uint32_t lo0 = (qid < 2) ? (src0 & 0x0F0F0F0Fu) : ((src0 >> 4) & 0x0F0F0F0Fu);
+                const uint32_t lo1 = (qid < 2) ? (src1 & 0x0F0F0F0Fu) : ((src1 >> 4) & 0x0F0F0F0Fu);
+                const uint32_t a0 = v0 ? sub32_bytes_u32(lo0 | (((qh0 >> (2 * qid)) & 0x03030303u) << 4)) : 0u;
+                const uint32_t a1 = v1 ? sub32_bytes_u32(lo1 | (((qh1 >> (2 * qid)) & 0x03030303u) << 4)) : 0u;
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                        smem.pipe.xq[cur] + (tg * 8 + b) * 32 + l0 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k16(d, a0, a1, b0);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[nt][0] = fmaf(dw0 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[0], acc[nt][0]);
+                    acc[nt][1] = fmaf(dw0 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[1], acc[nt][1]);
+                    acc[nt][2] = fmaf(dw1 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[2], acc[nt][2]);
+                    acc[nt][3] = fmaf(dw1 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[3], acc[nt][3]);
+                }
+            }
+        } else if constexpr (GTYPE == kTypeIQ4_XS) {
+            const float d0_all = v0 ? smem_ld_fp16_b2(blk0) : 0.0f;
+            const float d1_all = v1 ? smem_ld_fp16_b2(blk1) : 0.0f;
+            const uint16_t sh0 = v0 ? *reinterpret_cast<const uint16_t*>(blk0 + 2) : 0u;
+            const uint16_t sh1 = v1 ? *reinterpret_cast<const uint16_t*>(blk1 + 2) : 0u;
+            const uint32_t sl0 = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 4) : 0u;
+            const uint32_t sl1 = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 4) : 0u;
+            const int ls0 = (int) (((sl0 >> (4 * b)) & 0x0Fu) | (((sh0 >> (2 * b)) & 3u) << 4)) - 32;
+            const int ls1 = (int) (((sl1 >> (4 * b)) & 0x0Fu) | (((sh1 >> (2 * b)) & 3u) << 4)) - 32;
+            const float dw0 = v0 ? (d0_all * (float) ls0) : 0.0f;
+            const float dw1 = v1 ? (d1_all * (float) ls1) : 0.0f;
+            const uint32_t raw0 = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 8 + b * 16 + tig * 4) : 0u;
+            const uint32_t raw1 = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 8 + b * 16 + tig * 4) : 0u;
+            const uint2 w0_lh = iq4nl_lut8(raw0);
+            const uint2 w1_lh = iq4nl_lut8(raw1);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, w0_lh.x, w1_lh.x, w0_lh.y, w1_lh.y, b0, b1);
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[0], acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[1], acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[2], acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[3], acc[nt][3]);
+            }
+        } else if constexpr (GTYPE == kTypeIQ3_S) {
+            const float d0_all = v0 ? smem_ld_fp16_b2(blk0) : 0.0f;
+            const float d1_all = v1 ? smem_ld_fp16_b2(blk1) : 0.0f;
+            const uint32_t ls0 = v0 ? (1u + 2u * ((blk0[106 + (b >> 1)] >> (4 * (b & 1))) & 0x0Fu)) : 0u;
+            const uint32_t ls1 = v1 ? (1u + 2u * ((blk1[106 + (b >> 1)] >> (4 * (b & 1))) & 0x0Fu)) : 0u;
+            const float dw0 = d0_all * (float) ls0;
+            const float dw1 = d1_all * (float) ls1;
+            const uint32_t qh0 = v0 ? (uint32_t) blk0[66 + b] : 0u;
+            const uint32_t qh1 = v1 ? (uint32_t) blk1[66 + b] : 0u;
+            const int p_lo = tig >> 1, s_sh = 4 * (tig & 1);
+            const uint32_t a0 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + tig] | (((qh0 >> tig) & 1u) << 8)],
+                                                     blk0[74 + 4 * b + p_lo] >> s_sh) : 0u;
+            const uint32_t a2 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + 4 + tig] | (((qh0 >> (4 + tig)) & 1u) << 8)],
+                                                     blk0[74 + 4 * b + 2 + p_lo] >> s_sh) : 0u;
+            const uint32_t a1 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + tig] | (((qh1 >> tig) & 1u) << 8)],
+                                                     blk1[74 + 4 * b + p_lo] >> s_sh) : 0u;
+            const uint32_t a3 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + 4 + tig] | (((qh1 >> (4 + tig)) & 1u) << 8)],
+                                                     blk1[74 + 4 * b + 2 + p_lo] >> s_sh) : 0u;
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + tig * 4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(smem.pipe.xq[cur] + (tg * 8 + b) * 32 + 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[0], acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[1], acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * smem.pipe.dx[cur][t0 * 8 + b], (float) d[2], acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * smem.pipe.dx[cur][t1 * 8 + b], (float) d[3], acc[nt][3]);
+            }
         }
 
         if (ck + 1 < n_chunks) {
@@ -1616,15 +1888,15 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_cpasync_kernel(
         }
     }
 
-    __shared__ float s_red[8][MAX_T][16];
+    __syncthreads();
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
         const int t1 = t0 + 1;
-        s_red[warp][t0][g] = acc[nt][0];
-        s_red[warp][t1][g] = acc[nt][1];
-        s_red[warp][t0][8 + g] = acc[nt][2];
-        s_red[warp][t1][8 + g] = acc[nt][3];
+        smem.red[warp][t0][g] = acc[nt][0];
+        smem.red[warp][t1][g] = acc[nt][1];
+        smem.red[warp][t0][8 + g] = acc[nt][2];
+        smem.red[warp][t1][8 + g] = acc[nt][3];
     }
     __syncthreads();
 
@@ -1635,7 +1907,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_cpasync_kernel(
         if (row < n_out) {
             float sum = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) sum += s_red[w][tk][lr];
+            for (int w = 0; w < 8; ++w) sum += smem.red[w][tk][lr];
             y[(size_t) tk * n_out + row] = sum;
         }
     }
@@ -1685,28 +1957,30 @@ __global__ void __launch_bounds__(WARPS * 32) dense_i8_tc_decode_kernel(
             const int b = idx & 7;
             if (t < T && b < nb_here) {
                 const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
-                const float dx = __low2float(blk.ds);
-                s_dx[idx] = dx;
+                const float2 ds = __half22float2(blk.ds);
+                s_dx[idx] = ds.x;
                 const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
                 const uint32_t x0 = src32[0], x1 = src32[1], x2 = src32[2], x3 = src32[3];
                 const uint32_t x4 = src32[4], x5 = src32[5], x6 = src32[6], x7 = src32[7];
-                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
-                    int qsum = __dp4a(0x01010101, (int) x0, 0);
-                    qsum = __dp4a(0x01010101, (int) x1, qsum);
-                    qsum = __dp4a(0x01010101, (int) x2, qsum);
-                    qsum = __dp4a(0x01010101, (int) x3, qsum);
-                    qsum = __dp4a(0x01010101, (int) x4, qsum);
-                    qsum = __dp4a(0x01010101, (int) x5, qsum);
-                    qsum = __dp4a(0x01010101, (int) x6, qsum);
-                    qsum = __dp4a(0x01010101, (int) x7, qsum);
-                    s_xs[idx] = dx * (float) qsum;
+                if constexpr (GTYPE == kTypeQ4_0) {
+                    s_xs[idx] = ds.y;
+                } else if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
+                    int qsum0 = __dp4a(0x01010101, (int) x0, 0);
+                    qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x3, qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) x4, 0);
+                    qsum1 = __dp4a(0x01010101, (int) x5, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
+                    s_xs[idx] = ds.x * (float) (qsum0 + qsum1);
                 }
                 uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
                 dst4[0] = make_uint4(x0, x1, x2, x3);
                 dst4[1] = make_uint4(x4, x5, x6, x7);
             } else {
                 s_dx[idx] = 0.0f;
-                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) s_xs[idx] = 0.0f;
+                if constexpr (GTYPE == kTypeQ4_0 || GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) s_xs[idx] = 0.0f;
                 uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
                 dst4[0] = make_uint4(0u, 0u, 0u, 0u);
                 dst4[1] = make_uint4(0u, 0u, 0u, 0u);
@@ -1804,12 +2078,14 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
                 const int t_glob = n0 + t_loc;
                 if (t_glob < T && b < nb_here) {
                     const Q81Block& blk = xq[(size_t) t_glob * nb32 + k_blk0 + b];
-                    const float dx = __low2float(blk.ds);
-                    s_dx[idx] = dx;
+                    const float2 ds = __half22float2(blk.ds);
+                    s_dx[idx] = ds.x;
                     const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
                     const uint32_t w0u = src32[0], w1u = src32[1], w2u = src32[2], w3u = src32[3];
                     const uint32_t w4u = src32[4], w5u = src32[5], w6u = src32[6], w7u = src32[7];
-                    if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
+                    if constexpr (GTYPE == kTypeQ4_0) {
+                        s_xs[idx] = ds.y;
+                    } else if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
                         int qsum0 = __dp4a(0x01010101, (int) w0u, 0);
                         qsum0 = __dp4a(0x01010101, (int) w1u, qsum0);
                         qsum0 = __dp4a(0x01010101, (int) w2u, qsum0);
@@ -1819,10 +2095,10 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
                         qsum1 = __dp4a(0x01010101, (int) w6u, qsum1);
                         qsum1 = __dp4a(0x01010101, (int) w7u, qsum1);
                         if constexpr (GTYPE == kTypeQ2_K) {
-                            s_xs[idx * 2 + 0] = dx * (float) qsum0;
-                            s_xs[idx * 2 + 1] = dx * (float) qsum1;
+                            s_xs[idx * 2 + 0] = ds.x * (float) qsum0;
+                            s_xs[idx * 2 + 1] = ds.x * (float) qsum1;
                         } else {
-                            s_xs[idx] = dx * (float) (qsum0 + qsum1);
+                            s_xs[idx] = ds.x * (float) (qsum0 + qsum1);
                         }
                     }
                     uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
@@ -1833,7 +2109,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
                     if constexpr (GTYPE == kTypeQ2_K) {
                         s_xs[idx * 2 + 0] = 0.0f;
                         s_xs[idx * 2 + 1] = 0.0f;
-                    } else if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
+                    } else if constexpr (GTYPE == kTypeQ4_0 || GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
                         s_xs[idx] = 0.0f;
                     }
                     uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
@@ -1900,7 +2176,7 @@ bool dense_i8_tc_supported() {
 }
 
 bool dense_i8_tc_type_ok(int ggml_type) noexcept {
-    return ggml_type == kTypeQ8_0 || ggml_type == kTypeQ2_K || ggml_type == kTypeQ3_K ||
+    return ggml_type == kTypeQ4_0 || ggml_type == kTypeQ8_0 || ggml_type == kTypeQ2_K || ggml_type == kTypeQ3_K ||
            ggml_type == kTypeQ4_K || ggml_type == kTypeQ5_K || ggml_type == kTypeQ6_K ||
            ggml_type == kTypeIQ3_XXS || ggml_type == kTypeIQ4_NL || ggml_type == kTypeIQ3_S ||
            ggml_type == kTypeIQ4_XS;
@@ -1931,7 +2207,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
     if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 16 || n_out <= 0 || n_in <= 0)
         return false;
-    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    const int align_k = (ggml_type == kTypeQ4_0 || ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -1939,10 +2215,11 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
-    const bool can_cpasync = (current_cc() >= 80) && (((uintptr_t) w & 15u) == 0u);
+    const bool can_cpasync = (current_cc() >= 80) && (((uintptr_t) w & 15u) == 0u) && ((n_in % 256) == 0);
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
-        if constexpr (GT == kTypeQ4_K || GT == kTypeQ5_K) {
+        if constexpr (GT == kTypeQ4_0 || GT == kTypeQ4_K || GT == kTypeQ5_K ||
+                      GT == kTypeQ6_K || GT == kTypeIQ3_S || GT == kTypeIQ4_XS) {
             if (can_cpasync) {
                 if (T <= 8) {
                     dense_i8_tc_decode_cpasync_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
@@ -1960,6 +2237,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     };
 
     switch (ggml_type) {
+        case kTypeQ4_0: launch(std::integral_constant<int, kTypeQ4_0>{}); break;
         case kTypeQ8_0: launch(std::integral_constant<int, kTypeQ8_0>{}); break;
         case kTypeQ2_K: launch(std::integral_constant<int, kTypeQ2_K>{}); break;
         case kTypeQ3_K: launch(std::integral_constant<int, kTypeQ3_K>{}); break;
@@ -1985,7 +2263,7 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
     if (X_f16 == nullptr || W_blocks == nullptr || Y == nullptr || scratch == nullptr) return false;
     if (T <= 0 || N <= 0 || K <= 0) return false;
-    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    const int align_k = (ggml_type == kTypeQ4_0 || ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((K % align_k) != 0) return false;
     if (ldy <= 0) ldy = N;
 
@@ -2004,6 +2282,7 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
     const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);
 
     switch (ggml_type) {
+        case kTypeQ4_0: dense_i8_tc_prefill_kernel<kTypeQ4_0><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ8_0: dense_i8_tc_prefill_kernel<kTypeQ8_0><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ2_K: dense_i8_tc_prefill_kernel<kTypeQ2_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ3_K: dense_i8_tc_prefill_kernel<kTypeQ3_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;

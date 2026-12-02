@@ -1773,7 +1773,23 @@ class StrataEngine:
                         if own is not None:
                             own.append((t, held))
                         held = NO_LINE
-                on_token(t)
+                    on_token(t)
+                else:
+                    on_token(t)
+                    # Drain already-queued tokens from the same speculative verify burst (non-blocking);
+                    # any non-token line (e.g. DONE / INFO) stays in `held` for the next loop turn.
+                    burst_n = 1
+                    while burst_n < 32 and held is NO_LINE:
+                        try:
+                            nxt = lines_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if isinstance(nxt, str) and nxt.startswith("T "):
+                            on_token(int(nxt[2:]))
+                            burst_n += 1
+                        else:
+                            held = nxt
+                            break
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     send_stop()
                     stopped = True
@@ -2245,15 +2261,19 @@ class StrataEngine:
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
+                            _set_burst_more(cancel, bool(pending))
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
+                            _set_burst_more(cancel, False)
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
+                        _set_burst_more(cancel, bool(pending))
                         yield t
+                    _set_burst_more(cancel, False)
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
@@ -2721,7 +2741,11 @@ class StrataEngine:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
                     else:
-                        line = lines_q.get(timeout=min(wait, 0.5))
+                        try:
+                            line = lines_q.get_nowait()
+                        except queue.Empty:
+                            _set_burst_more(cancel, False)
+                            line = lines_q.get(timeout=min(wait, 0.5))
                 except queue.Empty:
                     if cancel.is_set():
                         return
@@ -2759,7 +2783,29 @@ class StrataEngine:
                         if isinstance(carry, str) and carry.startswith("LP "):
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
-                    yield t
+                        _set_burst_more(cancel, False)
+                        yield t
+                    else:
+                        # Drain any already-queued `T ` tokens from the same speculative verify burst (non-blocking)
+                        # so the SSE writer can coalesce them into one write + flush with zero added latency.
+                        burst = collections.deque((t,))
+                        while len(burst) < 32 and carry is NO_LINE:
+                            try:
+                                nxt = lines_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if isinstance(nxt, str) and nxt.startswith("T "):
+                                burst.append(int(nxt[2:]))
+                            else:
+                                carry = nxt
+                                break
+                        while burst:
+                            if cancel.is_set():
+                                _set_burst_more(cancel, False)
+                                return
+                            tok = burst.popleft()
+                            _set_burst_more(cancel, bool(burst))
+                            yield tok
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -2790,6 +2836,7 @@ class StrataEngine:
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
+            _set_burst_more(cancel, False)
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
@@ -4761,6 +4808,15 @@ def batch_slots_on(engine) -> bool:
 NO_LINE = object()                                   # StrataEngine.generate: no line held after a token
 
 
+def _set_burst_more(cancel, flag: bool) -> None:
+    """Signal to the SSE writer whether more tokens from the same verify burst are already queued (non-blocking)."""
+    if cancel is not None:
+        try:
+            cancel._strata_burst_more = flag
+        except AttributeError:
+            pass
+
+
 def stop_strings(req: dict) -> list[str]:
     """The request's stop strings: OpenAI's `stop` (a string or a list of up to 4) or Anthropic's `stop_sequences`
     (a list).  Empty strings are left out.  A bad value is a ValueError, so a 400 before anything is generated."""
@@ -5709,6 +5765,8 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": raw[:262144], "input_truncated": len(raw) > 262144,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  "_output_chunks": [], "_reasoning_chunks": [],
+                  "_output_len": 0, "_reasoning_len": 0,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5723,7 +5781,12 @@ class Service:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
+                out = {k: v for k, v in record.items() if not k.startswith("_")}
+                for name in ("output", "reasoning"):
+                    chunks = record.get("_" + name + "_chunks")
+                    if chunks:
+                        out[name] = out[name] + "".join(chunks)
+                return out
             return [{k: v for k, v in r.items()
                      if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
@@ -6170,12 +6233,13 @@ class Service:
             Path(path).unlink(missing_ok=True)
 
     def _note(self, n, evs, st=None, rate=None):
+        now = time.time()
         with self.status_lock:
             s = self.status if st is None else st
             s["generated"] = n
             if s.get("first_token") is None:
-                s["first_token"] = time.time()
-            (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
+                s["first_token"] = now
+            (self.rate if rate is None else rate).append((now, n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
@@ -6185,7 +6249,8 @@ class Service:
                     s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                if ev.text:
+                    s["tail"] = ((s.get("tail") or "") + ev.text)[-600:]
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -6463,16 +6528,20 @@ class Service:
                                 evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
+                                burst_more = getattr(cancel, "_strata_burst_more", False)
+                                last_ev_i = len(evs) - 1
+                                for ev_i, ev in enumerate(evs):
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
+                                    _set_burst_more(cancel, burst_more or (ev_i < last_ev_i))
                                     yield "event", ev
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
                                     last_out = time.perf_counter()
+                                    _set_burst_more(cancel, False)
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
@@ -8635,15 +8704,36 @@ def make_handler(svc: Service):
                         with svc.status_lock:
                             for name, value in (("output", content), ("reasoning", reasoning)):
                                 if value:
-                                    combined = self.record[name] + value
-                                    self.record[name] = combined[:262144]
-                                    self.record[name + "_truncated"] |= len(combined) > 262144
+                                    len_key = "_" + name + "_len"
+                                    cur_len = self.record.get(len_key, len(self.record[name]))
+                                    if cur_len < 262144:
+                                        rem = 262144 - cur_len
+                                        chunks_key = "_" + name + "_chunks"
+                                        chunks_list = self.record.get(chunks_key)
+                                        if chunks_list is None:
+                                            chunks_list = []
+                                            self.record[chunks_key] = chunks_list
+                                        if len(value) > rem:
+                                            chunks_list.append(value[:rem])
+                                            self.record[len_key] = 262144
+                                            self.record[name + "_truncated"] = True
+                                        else:
+                                            chunks_list.append(value)
+                                            self.record[len_key] = cur_len + len(value)
+                                    else:
+                                        self.record[name + "_truncated"] = True
                             if usage:
                                 self.record["usage"] = usage
                             if timings:
                                 self.record["timings"] = timings
                     yield item
             finally:
+                with svc.status_lock:
+                    for name in ("output", "reasoning"):
+                        chunks_list = self.record.get("_" + name + "_chunks")
+                        if chunks_list:
+                            self.record[name] = self.record[name] + "".join(chunks_list)
+                            chunks_list.clear()
                 items.close()
 
         def _openai(self, req):
@@ -8708,14 +8798,24 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
+            sse_buf = []
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        sse_buf.append(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self.wfile.write(b"".join(sse_buf))
+                        sse_buf.clear()
+                        self.wfile.flush()
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                        sse_buf.append(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        if not getattr(cancel, "_strata_burst_more", False) or len(sse_buf) >= 32:
+                            self.wfile.write(b"".join(sse_buf))
+                            sse_buf.clear()
+                            self.wfile.flush()
+                sse_buf.append(b"data: [DONE]\n\n")
+                self.wfile.write(b"".join(sse_buf))
+                sse_buf.clear()
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -8723,18 +8823,30 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 err = {"error": {"type": "server_error", "message": died_note(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except QueueWaitExpired as e:
                 err = {"error": {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except StructuredOutputError as e:
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
         def _responses_ready(self, req, events):
@@ -8809,8 +8921,18 @@ def make_handler(svc: Service):
                 return self._json(200, result)
             self._sse()
             last = time.monotonic()
+            sse_buf = []
+
+            def flush_sse():
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
+                    self.wfile.flush()
 
             def send(e):
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                                  json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
@@ -8820,14 +8942,20 @@ def make_handler(svc: Service):
                         # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
                         # prompt is read, a response.in_progress every 15 s tells it the server is still working
                         if time.monotonic() - last >= 15:
-                            send(asm.in_progress())
+                            ip = asm.in_progress()
+                            sse_buf.append(f"event: {ip['type']}\n".encode() + b"data: " +
+                                           json.dumps(ip, ensure_ascii=False).encode() + b"\n\n")
                             last = time.monotonic()
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
+                            sse_buf.append(b": keep-alive\n\n")
+                        flush_sse()
                     else:
-                        send(e)
+                        sse_buf.append(f"event: {e['type']}\n".encode() + b"data: " +
+                                       json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                         last = time.monotonic()
-                    self.wfile.flush()
+                        if not getattr(cancel, "_strata_burst_more", False) or len(sse_buf) >= 32:
+                            flush_sse()
+                flush_sse()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -8945,14 +9073,25 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
+            sse_buf = []
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        sse_buf.append(b": keep-alive\n\n")
+                        self.wfile.write(b"".join(sse_buf))
+                        sse_buf.clear()
+                        self.wfile.flush()
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        sse_buf.append(f"event: {name}\n".encode() + b"data: " +
+                                       json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        if not getattr(cancel, "_strata_burst_more", False) or len(sse_buf) >= 32:
+                            self.wfile.write(b"".join(sse_buf))
+                            sse_buf.clear()
+                            self.wfile.flush()
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -8961,15 +9100,24 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
+                if sse_buf:
+                    self.wfile.write(b"".join(sse_buf))
+                    sse_buf.clear()
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler

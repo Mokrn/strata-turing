@@ -1071,6 +1071,74 @@ double DraftPolicy::live_eff_cost_ms(int t) const {
     return c1 + std::max(0.0, ct - c1) * live_cost_scale_;
 }
 
+void DraftPolicy::set_df2_sampling(bool sampled) {
+    const int mode = sampled ? 1 : 0;
+    if (df2_sampled_regime_ != -1 && df2_sampled_regime_ != mode) {
+        df2_ok_.fill(0.0);
+        df2_n_.fill(0.0);
+    }
+    df2_sampled_regime_ = mode;
+}
+
+double DraftPolicy::df2_draft_rate(double p, bool sampled) const {
+    const double cp = std::clamp(p, 0.0, 1.0);
+    const int b = p_bucket(cp);
+    const double prior = cp;
+    const int mode = sampled ? 1 : 0;
+    if (df2_sampled_regime_ != -1 && df2_sampled_regime_ != mode) return prior;
+    return (df2_ok_[b] + kPriorN * prior) / (df2_n_[b] + kPriorN);
+}
+
+void DraftPolicy::observe_df2_probs(const float* p, int n, int accepted, bool sampled) {
+    set_df2_sampling(sampled);
+    if (p == nullptr || n <= 0) return;
+    for (int j = 0; j < n && j <= accepted; ++j) {
+        const double cp = std::clamp((double) p[j], 0.0, 1.0);
+        const int b = p_bucket(cp);
+        const double v = (j < accepted ? 1.0 : 0.0);
+        df2_ok_[b] = kCalDecay * df2_ok_[b] + v;
+        df2_n_[b] = kCalDecay * df2_n_[b] + 1.0;
+    }
+}
+
+int DraftPolicy::choose_df2_window(const float* dprob, int cap, bool sampled) const {
+    cap = std::clamp(cap, 1, max_t_);
+    if (dprob == nullptr || cap <= 1) return 1;
+    // Always maximize pure expected throughput E(T) / live_eff_cost_ms(T) rather than a fixed r_op floor.
+    auto score = [&](double e, double ms) -> double {
+        const double c = std::max(1e-3, ms);
+        return e / c;
+    };
+    double best_v = score(1.0, live_eff_cost_ms(1));
+    int best_t = 1;
+    double surv = 1.0;
+    double e = 1.0;
+    double surv_arr[kMaxT + 1] = {};
+    surv_arr[1] = 1.0;
+    for (int j = 0; j < cap - 1; ++j) {
+        const int t = j + 2;
+        const double a = df2_draft_rate((double) dprob[j], sampled);
+        surv *= a;
+        e += surv;
+        surv_arr[t] = surv;
+        if (!allowed(t)) continue;
+        const double v = score(e, live_eff_cost_ms(t));
+        if (v > best_v * (1.0 + margin_ / 3.0)) {
+            best_v = v;
+            best_t = t;
+        }
+    }
+    if (!fixed_) {
+        for (int t = best_t + 1; t <= cap; ++t) {
+            if (!allowed(t) || surv_arr[t] < 0.25) continue;
+            const bool need_probe = cost_n_[bk_][t] < kProbes;
+            const bool need_reprobe = robust_ && cost_n_[bk_][t] > 0 && (rounds_ - last_[bk_][t] > 64.0);
+            if (need_probe || need_reprobe) return t;
+        }
+    }
+    return best_t;
+}
+
 DraftPolicy::ChainSnapshot DraftPolicy::chain_snapshot(int cap) const {
     ChainSnapshot sn;
     sn.cap = std::clamp(cap, 1, max_t_);

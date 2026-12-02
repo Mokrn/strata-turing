@@ -3741,17 +3741,34 @@ static int dense_i8_tc_env_mode() {
     return mode;
 }
 
+static bool dense_i8_tc_ext_enabled(int tc_mode) {
+    // Wave 2E gate for Q4_0(2) / Q6_K(14) / IQ3_S(21) / IQ4_XS(23) cp.async INT8 TC at ncols = 5..16.
+    // Default ON (1) when STRATA_DENSE_I8_TC != 0; STRATA_DENSE_I8_TC_EXT=0 falls back cleanly to Q4_K/Q5_K-only TC.
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_EXT");
+        if (e == nullptr || e[0] == '\0') return -1;
+        return std::atoi(e) != 0 ? 1 : 0;
+    }();
+    if (tc_mode == 0) return false;
+    return env != 0;
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     const int tc_mode = dense_i8_tc_env_mode();
     const bool tc_packed = (ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
-                           (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0);
+                           (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0) ||
+                           (ggml_type == 2 && !q4_packed_registry().empty() && q4_packed_registry().count(weights) != 0);
     const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
                            ncols >= 5 && ncols <= 16 && n_out >= 1024 && (n_in % 256 == 0) &&
                            (((uintptr_t) weights & 15u) == 0u) && dense_i8_tc_decode_enabled();
+    const bool tc_ext = dense_i8_tc_ext_enabled(tc_mode) && !tc_packed &&
+                        (ggml_type == 2 || ggml_type == 14 || ggml_type == 21 || ggml_type == 23) &&
+                        ncols >= 5 && ncols <= 16 && n_out >= 1024 && (n_in % 256 == 0) &&
+                        (((uintptr_t) weights & 15u) == 0u) && dense_i8_tc_decode_enabled();
     const bool tc_opt = (tc_mode == 1) && !tc_packed && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
                         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
-    if (tc_auto_k || tc_opt) {
+    if (tc_auto_k || tc_ext || tc_opt) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
@@ -4202,9 +4219,12 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     const int tc_mode = dense_i8_tc_env_mode();
     const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
                            ncols >= 5 && n_out >= 1024 && dense_i8_tc_decode_enabled();
+    const bool tc_ext = dense_i8_tc_ext_enabled(tc_mode) &&
+                        (ggml_type == 2 || ggml_type == 14 || ggml_type == 21 || ggml_type == 23) &&
+                        ncols >= 5 && n_out >= 1024 && dense_i8_tc_decode_enabled();
     const bool tc_opt = (tc_mode == 1) && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
                         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
-    if ((tc_auto_k || tc_opt) && g_tune_rows == 0) {
+    if ((tc_auto_k || tc_ext || tc_opt) && g_tune_rows == 0) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

@@ -10,9 +10,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -20,7 +23,17 @@
 #include <sched.h>
 #endif
 
-namespace strata::core { void conversation_checkpoint_join(const void* only); }
+namespace strata::core {
+struct QsaState;
+struct ModelGeometry;
+void conversation_checkpoint_join(const void* only);
+bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                             int64_t upto, bool include_index, std::string& error,
+                             int64_t unchanged_tokens);
+bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                    int64_t captured, int64_t upto, bool include_index, std::string& error,
+                                    int64_t unchanged_tokens);
+}
 namespace strata::core::conversation_detail {
 
 /// The private copy streams and ordering events (below) belong to a thread, but a thread can be short-lived: the layer
@@ -270,6 +283,131 @@ inline cudaError_t order_after_queued() {
     e = cudaEventRecord(events[(size_t) dev], s);
     if (e != cudaSuccess) return e;
     return cudaStreamWaitEvent(nullptr, events[(size_t) dev], 0);
+}
+
+/// Wave 1B: parallel host-to-host RAM copy for streamed/ring KV pools (st.kv_mode != 0 && part < 4),
+/// bypassing cudaMemcpyAsync + cudaStreamSynchronize when both source and destination are in host RAM.
+struct HostCopyTask {
+    void* dst;
+    const void* src;
+    size_t bytes;
+};
+
+struct HostMemcpyPool {
+    std::mutex call_mu;
+    std::mutex q_mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    const HostCopyTask* tasks = nullptr;
+    size_t n_tasks = 0;
+    std::atomic<size_t> next{0};
+    size_t generation = 0;
+    size_t active_workers = 0;
+    bool initialized = false;
+
+    void init_locked() {
+        if (initialized) return;
+        initialized = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n = std::clamp<size_t>(hw ? (size_t) hw : 8u, 2u, 16u);
+        workers.reserve(n - 1);
+        for (size_t i = 1; i < n; ++i) {
+            workers.emplace_back([this] {
+#if defined(__linux__)
+                strata::platform::widen_to_home();
+#endif
+                size_t seen = 0;
+                for (;;) {
+                    const HostCopyTask* cur_tasks = nullptr;
+                    size_t cur_n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(q_mu);
+                        cv_work.wait(lk, [&] { return generation != seen; });
+                        seen = generation;
+                        cur_tasks = tasks;
+                        cur_n = n_tasks;
+                    }
+                    for (;;) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= cur_n) break;
+                        std::memcpy(cur_tasks[idx].dst, cur_tasks[idx].src, cur_tasks[idx].bytes);
+                        core::progress_beat();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(q_mu);
+                        if (--active_workers == 0) cv_done.notify_one();
+                    }
+                }
+            });
+            workers.back().detach();   // leaked on purpose like CopyHandlePool: avoids static-dtor hangs
+        }
+    }
+
+    void run(const std::vector<HostCopyTask>& slices) {
+        if (slices.empty()) return;
+        std::lock_guard<std::mutex> call_lk(call_mu);
+        init_locked();
+        if (workers.empty() || slices.size() <= 1) {
+            for (const auto& s : slices) {
+                std::memcpy(s.dst, s.src, s.bytes);
+                core::progress_beat();
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            tasks = slices.data();
+            n_tasks = slices.size();
+            next.store(0, std::memory_order_relaxed);
+            active_workers = workers.size();
+            ++generation;
+        }
+        cv_work.notify_all();
+        for (;;) {
+            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= slices.size()) break;
+            std::memcpy(slices[idx].dst, slices[idx].src, slices[idx].bytes);
+            core::progress_beat();
+        }
+        std::unique_lock<std::mutex> lk(q_mu);
+        cv_done.wait(lk, [&] { return active_workers == 0; });
+        tasks = nullptr;
+        n_tasks = 0;
+    }
+};
+
+inline HostMemcpyPool& host_memcpy_pool() {
+    static HostMemcpyPool* p = new HostMemcpyPool;
+    return *p;
+}
+
+inline void parallel_host_memcpy(const std::vector<HostCopyTask>& tasks) {
+    if (tasks.empty()) return;
+    size_t total_bytes = 0;
+    for (const auto& t : tasks) total_bytes += t.bytes;
+    if (total_bytes == 0) return;
+
+    constexpr size_t kParallelMinBytes = (size_t) 512 << 10;
+    constexpr size_t kSliceBytes = (size_t) 2 << 20;
+    if (total_bytes < kParallelMinBytes) {
+        for (const auto& t : tasks)
+            if (t.bytes > 0) std::memcpy(t.dst, t.src, t.bytes);
+        core::progress_beat();
+        return;
+    }
+
+    std::vector<HostCopyTask> slices;
+    slices.reserve(tasks.size() + total_bytes / kSliceBytes + 1);
+    for (const auto& t : tasks) {
+        size_t off = 0;
+        while (off < t.bytes) {
+            const size_t n = std::min(kSliceBytes, t.bytes - off);
+            slices.push_back({static_cast<uint8_t*>(t.dst) + off, static_cast<const uint8_t*>(t.src) + off, n});
+            off += n;
+        }
+    }
+    host_memcpy_pool().run(slices);
 }
 
 } // namespace strata::core::conversation_detail

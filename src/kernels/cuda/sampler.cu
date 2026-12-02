@@ -1734,7 +1734,7 @@ __global__ void __launch_bounds__(512)
 tp2_head_merge_kernel(const int2* __restrict__ local_out0, const int2* __restrict__ peer_out1,
                       const volatile uint32_t* __restrict__ peer_flag1, volatile uint32_t* __restrict__ my_main_flag0,
                       const TpHeadSampleCfg* m_cfg, TpHeadSampleCfg byval_cfg, int use_mapped_cfg,
-                      int n_rows, uint32_t wait_val, int32_t* __restrict__ out) {
+                      const int32_t* __restrict__ spec_pay_ext, int n_rows, uint32_t wait_val, int32_t* __restrict__ out) {
     __shared__ int sh_cfg_w[sizeof(TpHeadSampleCfg) / sizeof(int)];
     const TpHeadSampleCfg cfg = load_tp_head_cfg(m_cfg, byval_cfg, use_mapped_cfg, sh_cfg_w);
     const uint32_t wval = use_mapped_cfg ? cfg.seq : wait_val;
@@ -1774,7 +1774,16 @@ tp2_head_merge_kernel(const int2* __restrict__ local_out0, const int2* __restric
         }
     } else if (warp < n_rows) {
         constexpr int kMaxRowsBlock = 16;
-        __shared__ int2 sh_pair[kMaxRowsBlock][2 * kSelMax];
+        // Reuse the 1024 B/warp pair merge buffer for spec rejection sampling (0 extra shared memory!)
+        union MergeScratch {
+            int2 pair[2 * kSelMax];
+            struct {
+                double rw[kSelMax];
+                int qid[kSelMax];
+                float qpr[kSelMax];
+            } spec;
+        };
+        __shared__ MergeScratch sh_sc[kMaxRowsBlock];
         __shared__ int sh_ids[kMaxRowsBlock][kSelMax];
         __shared__ float sh_log[kMaxRowsBlock][kSelMax];
         __shared__ double sh_ex[kMaxRowsBlock][kSelMax];
@@ -1786,7 +1795,7 @@ tp2_head_merge_kernel(const int2* __restrict__ local_out0, const int2* __restric
         const int k = greedy_pick ? 1 : sampled_k(p.top_k, full_vocab);
 
         for (int i = lane; i < k; i += 32) {
-            sh_pair[t][i] = local_out0[(size_t) t * (size_t) k + i];
+            sh_sc[t].pair[i] = local_out0[(size_t) t * (size_t) k + i];
             uint32_t px, py;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
             asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];"
@@ -1795,19 +1804,138 @@ tp2_head_merge_kernel(const int2* __restrict__ local_out0, const int2* __restric
             const volatile int2* vp = peer_out1 + (size_t) t * (size_t) k + i;
             px = (uint32_t) vp->x; py = (uint32_t) vp->y;
 #endif
-            sh_pair[t][k + i] = make_int2((int) px, (int) py);
+            sh_sc[t].pair[k + i] = make_int2((int) px, (int) py);
         }
         __syncwarp();
-        warp_merge_lists(sh_pair[t], 2, k, k, full_vocab, [&](int i, float v, int id) {
+        warp_merge_lists(sh_sc[t].pair, 2, k, k, full_vocab, [&](int i, float v, int id) {
             if (lane == 0) { sh_ids[t][i] = id < full_vocab ? id : 0; sh_log[t][i] = v; }
         });
         __syncwarp();
         if (greedy_pick) {
             if (lane == 0) out[t] = sh_ids[t][0];
         } else {
-            const int t_rel = (cfg.fork > 0 && t >= cfg.fork) ? (cfg.multi_sib ? 0 : (t - cfg.fork)) : t;
-            int* out_base = (cfg.fork > 0 && t >= cfg.fork) ? (cfg.multi_sib ? (out + t) : (out + cfg.fork)) : out;
-            sampled_tail_warp(sh_ids[t], sh_log[t], k, p, t_rel, out_base, sh_ex[t]);
+            const int n_keep = sampled_probs_warp(sh_log[t], k, p, sh_ex[t]);
+            const int32_t* const spay_m =
+                use_mapped_cfg ? (reinterpret_cast<const int32_t*>(m_cfg + 1) + cfg.spec_q_off) : spec_pay_ext;
+            if (cfg.spec_nq > 0 && cfg.fork == 0 && spay_m != nullptr) {
+                // Wave 2A: 100% lossless in-graph probabilistic rejection sampling (DFlash2 Top-16 & MTP Top-k).
+                // Independent per-row draws matching spec_prob.hpp / spec_verify_merge_kernel:
+                //   t < n_rows - 1: accept d_t with min(1, p(d_t)/q(d_t)), else sample residual norm(max(0, p - q)).
+                //   t == n_rows - 1: plain sample from p (bonus token).
+                const volatile int32_t* const vsp = reinterpret_cast<const volatile int32_t*>(spay_m);
+                const int d = (t < n_rows - 1) ? vsp[t] : -1;
+                const bool has_q = (t < cfg.spec_nq) && (t < n_rows - 1) && (cfg.spec_q_k > 0);
+                const int qk = cfg.spec_q_k <= kSelMax ? cfg.spec_q_k : kSelMax;
+                if (has_q) {
+                    const volatile int32_t* const vq = vsp + (n_rows - 1) + t * (2 * cfg.spec_q_k);
+                    const volatile float* const vqp = reinterpret_cast<const volatile float*>(vq + cfg.spec_q_k);
+                    for (int i = lane; i < qk; i += 32) {
+                        sh_sc[t].spec.qid[i] = vq[i];
+                        sh_sc[t].spec.qpr[i] = vqp[i];
+                    }
+                    __syncwarp();
+                }
+                const uint64_t pos = p.counter + (uint64_t) t;
+                int dec = 0, point = 1;
+                if (lane == 0 && d >= 0) {
+                    double pd = 0.0;
+                    for (int i = 0; i < n_keep; ++i)
+                        if (sh_ids[t][i] == d) { pd = sh_ex[t][i]; break; }
+                    double qd = -1.0;
+                    if (has_q) {
+                        for (int i = 0; i < qk; ++i) {
+                            const int id = sh_sc[t].spec.qid[i];
+                            if (id < 0) break;
+                            if (id == d) { qd = (double) sh_sc[t].spec.qpr[i]; break; }
+                        }
+                    }
+                    point = (qd > 0.0) ? 0 : 1;
+                    const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
+                    dec = (pd > 0.0 && (point ? ((double) u < pd) : ((double) u * qd < pd))) ? 1 : 2;
+                }
+                dec = __shfl_sync(kFullMask, dec, 0);
+                point = __shfl_sync(kFullMask, point, 0);
+                if (dec == 2) {
+                    for (int i = lane; i < n_keep; i += 32) {
+                        double wi;
+                        if (point) {
+                            wi = (sh_ids[t][i] == d) ? 0.0 : sh_ex[t][i];
+                        } else {
+                            double qi = 0.0;
+                            const int tid_i = sh_ids[t][i];
+                            for (int j = 0; j < qk; ++j) {
+                                const int qid_j = sh_sc[t].spec.qid[j];
+                                if (qid_j < 0) break;
+                                if (qid_j == tid_i) { qi = (double) sh_sc[t].spec.qpr[j]; break; }
+                            }
+                            wi = sh_ex[t][i] - qi;
+                            if (wi < 0.0) wi = 0.0;
+                        }
+                        sh_sc[t].spec.rw[i] = wi;
+                    }
+                    __syncwarp();
+                }
+                if (lane == 0) {
+                    int tok;
+                    if (dec == 0) {
+                        const float u = philox_uniform(p.seed, pos);
+                        double cum = 0.0;
+                        tok = sh_ids[t][n_keep > 0 ? n_keep - 1 : 0];
+                        for (int i = 0; i < n_keep; ++i) {
+                            cum += sh_ex[t][i];
+                            if ((double) u < cum) { tok = sh_ids[t][i]; break; }
+                        }
+                    } else if (dec == 1) {
+                        tok = d;
+                    } else {
+                        double sum = 0.0;
+                        for (int i = 0; i < n_keep; ++i) sum += sh_sc[t].spec.rw[i];
+                        const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrResid);
+                        if (!(sum > 1e-12)) {
+                            double cum = 0.0;
+                            tok = sh_ids[t][n_keep > 0 ? n_keep - 1 : 0];
+                            for (int i = 0; i < n_keep; ++i) {
+                                cum += sh_ex[t][i];
+                                if ((double) u < cum) { tok = sh_ids[t][i]; break; }
+                            }
+                        } else {
+                            double cum = 0.0;
+                            int last = -1;
+                            tok = sh_ids[t][0];
+                            bool done = false;
+                            for (int i = 0; i < n_keep; ++i) {
+                                const double wi = sh_sc[t].spec.rw[i];
+                                if (!(wi > 0.0)) continue;
+                                last = i;
+                                cum += wi / sum;
+                                if ((double) u < cum) { tok = sh_ids[t][i]; done = true; break; }
+                            }
+                            if (!done && last >= 0) tok = sh_ids[t][last];
+                        }
+                    }
+                    out[t] = tok;
+                }
+            } else {
+                const int t_rel = (cfg.fork > 0 && t >= cfg.fork) ? (cfg.multi_sib ? 0 : (t - cfg.fork)) : t;
+                if (lane == 0) {
+                    int pick = sh_ids[t][n_keep > 0 ? n_keep - 1 : 0];
+                    if (p.gumbel) {
+                        double best = -1.0;
+                        for (int i = 0; i < n_keep; ++i) {
+                            const double r = sh_ex[t][i] / gumbel_exp(p.seed, p.counter + (uint64_t) t_rel, (uint32_t) sh_ids[t][i]);
+                            if (r > best) { best = r; pick = sh_ids[t][i]; }
+                        }
+                    } else {
+                        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t_rel);
+                        double cum = 0.0;
+                        for (int i = 0; i < n_keep; ++i) {
+                            cum += sh_ex[t][i];
+                            if ((double) u < cum) { pick = sh_ids[t][i]; break; }
+                        }
+                    }
+                    out[t] = pick;
+                }
+            }
         }
     }
 }
@@ -1845,7 +1973,7 @@ void tp2_head_merge_and_sample(const void* local_out0, const void* peer_out1, co
     TpHeadSampleCfg dummy{};
     tp2_head_merge_kernel<<<1, (unsigned) threads, 0, (cudaStream_t) stream>>>(
         (const int2*) local_out0, (const int2*) peer_out1, peer_flag1, my_main_flag0,
-        m_cfg, dummy, 1, n_rows, 0u, out);
+        m_cfg, dummy, 1, nullptr, n_rows, 0u, out);
     coupled_check("tp2_head_merge");
 }
 
@@ -1854,7 +1982,8 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
                            int n_tokens, int full_vocab, const int* hist0_dev, const int* hist1_dev,
                            int history_len, const SamplerParams& p0_in, const SamplerParams& p1_in, int fork,
                            uint32_t seq, void* local_out0, void* local_out1, void* scratch0, void* scratch1,
-                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib) {
+                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib,
+                           const int32_t* spec_pay_m, int spec_nq, int spec_q_k) {
     if (n_tokens <= 0 || n_tokens > 16 || local_n0 <= 0 || local_n1 <= 0 ||
         scratch0 == nullptr || scratch1 == nullptr || local_out0 == nullptr || local_out1 == nullptr ||
         p2p_arg0 == nullptr || p2p_flag0 == nullptr)
@@ -1875,6 +2004,8 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
     cfg.n_vocab = full_vocab;
     cfg.seq = seq;
     cfg.multi_sib = multi_sib ? 1 : 0;
+    cfg.spec_nq = spec_nq;
+    cfg.spec_q_k = spec_q_k;
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
@@ -1888,14 +2019,14 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
         (const int2*) local_out1, (int2*) p2p_arg0, p2p_flag0, nullptr, nullptr, cfg, 0, n_tokens, seq);
     (void) cudaStreamQuery((cudaStream_t) stream1);
 
-    // 2. Overlap Rank 0 local Top-k + merge + sampled_tail_warp
+    // 2. Overlap Rank 0 local Top-k + merge + sampled_probs_warp / spec rejection
     cudaSetDevice(dev0);
     tp2_head_part_kernel<<<dim3((unsigned) nb0, (unsigned) n_tokens), kSplitWarps * 32, 0, (cudaStream_t) stream0>>>(
         logits0, local_n0, row_off0, full_vocab, hist0_dev, history_len, nullptr, cfg, 0,
         (TpHeadRowScratch*) scratch0, (int2*) local_out0, nullptr);
     tp2_head_merge_kernel<<<1, (unsigned) (n_tokens * 32), 0, (cudaStream_t) stream0>>>(
         (const int2*) local_out0, (const int2*) p2p_arg0, p2p_flag0, nullptr,
-        nullptr, cfg, 0, n_tokens, seq, out0_mapped);
+        nullptr, cfg, 0, spec_pay_m, n_tokens, seq, out0_mapped);
 
     cudaSetDevice(prev_dev);
     return cudaGetLastError() == cudaSuccess;

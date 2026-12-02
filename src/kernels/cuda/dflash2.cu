@@ -525,9 +525,9 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 #endif
 }
 
-__device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
+__device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum = nullptr);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int a = blockIdx.x;                      // kvh * 32 + qi
     const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
     float M = -INFINITY;
@@ -542,7 +542,7 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     }
     const int row = qi >> 2, g = qi & 3;
     // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd, xsum);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -689,7 +689,8 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rows_kernel(Df2Segs segs, con
 // unsigned q = 0..15 (value = (q - 8) * d, ggml Q4_0).  sum((q - 8) x) = sum(q x) - 8 sum(x): the sum of the lane's 16 activations is one more dp4a
 // per word and column, shared by the 8 rows.  The fp16 block scales follow the nibble plane (n_out * n_in / 2 bytes) in the Q8 plane's order.
 template <int WARPS, int UNR = 2>
-__global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+__global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                           const uint32_t* __restrict__ xsum_pack, int n_in, int ncols) {
     constexpr int R = 8;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_g = (blockIdx.x * WARPS + warp) * R;
@@ -699,6 +700,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
     const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    const int16_t* xs16 = reinterpret_cast<const int16_t*>(xsum_pack);
     float acc[R][8];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -720,10 +722,15 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-            int xsum = STRATA_DP4A(0x01010101, x.x, 0);
-            xsum = STRATA_DP4A(0x01010101, x.y, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.z, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+            int xsum;
+            if (xs16 != nullptr) {
+                xsum = (int) xs16[(size_t) c * (2 * nb) + st * 32 + lane];
+            } else {
+                xsum = STRATA_DP4A(0x01010101, x.x, 0);
+                xsum = STRATA_DP4A(0x01010101, x.y, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.z, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+            }
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int isum = STRATA_DP4A(w[r].x, x.x, 0);
@@ -750,9 +757,10 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
 
 // The Q4_0 GEMM with R rows a warp (R = 4, 2, 1) instead of 8, as gemm_rows_kernel is to gemm8_kernel: a group of 8 rows is shared by 8 / R warps, each reading only its
 // rows' nibbles and scales; every output keeps the arithmetic of gemm4_kernel (same steps in the same order per lane, the same xsum and shuffle tree), so the result is bitwise
-// the same.  The activations' per-column sum is recomputed by each of the group's warps (4 dp4a a column and step).
+// the same.  Uses precomputed half-block xsum when provided (saves 32 dp4a/step/warp).
 template <int WARPS, int R, int UNR>
-__global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+__global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                                const uint32_t* __restrict__ xsum_pack, int n_in, int ncols) {
     constexpr int SUBS = 8 / R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wi = blockIdx.x * WARPS + warp;
@@ -763,6 +771,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    const int16_t* xs16 = reinterpret_cast<const int16_t*>(xsum_pack);
     float acc[R][8];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -784,10 +793,15 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-            int xsum = STRATA_DP4A(0x01010101, x.x, 0);
-            xsum = STRATA_DP4A(0x01010101, x.y, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.z, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+            int xsum;
+            if (xs16 != nullptr) {
+                xsum = (int) xs16[(size_t) c * (2 * nb) + st * 32 + lane];
+            } else {
+                xsum = STRATA_DP4A(0x01010101, x.x, 0);
+                xsum = STRATA_DP4A(0x01010101, x.y, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.z, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+            }
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int isum = STRATA_DP4A(w[r].x, x.x, 0);
@@ -812,8 +826,185 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
         }
 }
 
+// ---- Wave 2A: Ampere sm_80+ 2-stage cp.async + mma.sync.m16n8k32 INT8 Tensor Core Q4_0 GEMM for ncols == 8.
+// Exact 32-element integer dot parity per Q4_0 block: d[r][c] = sum_{e=0..31} q_w[e] * x[e], then (d - 8 * xsum) * dw * xs.
+// Smem: 23.25 KB (WARPS=4) / 14.25 KB (WARPS=2), both < 24 KB, 0-way bank conflicts (XOR-swizzled W, padded X), ~40 regs (0 spills).
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void df2_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+__device__ __forceinline__ void df2_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N>
+__device__ __forceinline__ void df2_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+__device__ __forceinline__ void df2_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                    uint32_t b0, uint32_t b1) {
+    int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+}
+#endif
+
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) gemm4_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                              const uint32_t* __restrict__ xsum_pack, int n_in, int ncols, int total_rows) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    struct Stage {
+        uint32_t W[WARPS][16][32];   // 16 rows x 8 blocks x 4 uint32 (XOR-swizzled by r&7 -> 0 bank conflicts)
+        uint32_t X[8][68];           // 8 cols x 8 blocks x 8 uint32 + 4 uint32 pad (32/32 banks conflict-free)
+        uint16_t Wd[WARPS][16][8];   // 16 rows x 8 fp16 scales
+        float    Xd[8][8];           // 8 cols x 8 fp32 scales
+        uint32_t Xsum[8][8];         // 8 cols x 8 packed (int16 lo, int16 hi) sums
+    };
+    __shared__ __align__(16) Stage stg[2];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int row_g = ((int) blockIdx.x * WARPS + warp) * 16;
+    const bool active_warp = row_g < total_rows;
+    const Df2Seg sg = df2_pick(segs, active_warp ? row_g : 0);
+    const int row0 = active_warp ? (row_g - sg.row0) : 0;
+    const int nb = n_in / 32;
+    const int n_ht = nb / 8;   // 256-K half-steps (8 Q4_0 blocks per stage; n_in % 512 == 0 => n_ht >= 2)
+
+    const int g = lane >> 2;          // 0..7
+    const int tig = lane & 3;         // 0..3
+    const int widx = tig >> 1;        // 0..1 (word pair inside 16-byte Q4 block)
+    const int nsh = (tig & 1) << 2;   // 0 or 4 (low / high nibble)
+    const int c0 = 2 * tig;
+    const int c1 = 2 * tig + 1;
+
+    const uint8_t* const wq_base0 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * (size_t) (n_in / 2);
+    const uint8_t* const wq_base1 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) (row0 + 8) * (size_t) (n_in / 2);
+    const __half* const wd_base0 = sg.d + (size_t) row0 * (size_t) nb;
+    const __half* const wd_base1 = sg.d + (size_t) (row0 + 8) * (size_t) nb;
+
+    const int ld_r = lane >> 3;   // 0..3
+    const int ld_b = lane & 7;    // 0..7
+
+    auto issue_tile = [&](int s, int ht) {
+        const int st = ht >> 1, hs = ht & 1;
+        if (active_warp) {
+            const size_t w_off = (size_t) st * 2048 + (size_t) hs * 128 + (size_t) ld_b * 16;
+            const int sw0 = ld_b ^ ld_r;
+            const int sw1 = ld_b ^ (ld_r + 4);
+            df2_cp_async_16(&stg[s].W[warp][ld_r][sw0 * 4],          wq_base0 + w_off + (size_t) ld_r * 256);
+            df2_cp_async_16(&stg[s].W[warp][ld_r + 4][sw1 * 4],      wq_base0 + w_off + (size_t) (ld_r + 4) * 256);
+            df2_cp_async_16(&stg[s].W[warp][8 + ld_r][sw0 * 4],      wq_base1 + w_off + (size_t) ld_r * 256);
+            df2_cp_async_16(&stg[s].W[warp][12 + ld_r][sw1 * 4],     wq_base1 + w_off + (size_t) (ld_r + 4) * 256);
+            if (lane < 16) {
+                const int rl = lane & 7;
+                const __half* const wb = (lane < 8) ? wd_base0 : wd_base1;
+                df2_cp_async_16(&stg[s].Wd[warp][lane][0], wb + (size_t) st * 128 + (size_t) rl * 16 + (size_t) hs * 8);
+            }
+        }
+#pragma unroll
+        for (int i = tid; i < 128; i += WARPS * 32) {
+            const int c = i >> 4, off16 = i & 15;
+            df2_cp_async_16(&stg[s].X[c][off16 * 4], xq + (size_t) c * (size_t) n_in + (size_t) ht * 256 + (size_t) off16 * 16);
+        }
+        if (tid < 16) {
+            const int c = tid >> 1, sub = tid & 1;
+            df2_cp_async_16(&stg[s].Xd[c][sub * 4], xd + (size_t) c * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
+        } else if (tid < 32 && xsum_pack != nullptr) {
+            const int j = tid - 16, c = j >> 1, sub = j & 1;
+            df2_cp_async_16(&stg[s].Xsum[c][sub * 4], xsum_pack + (size_t) c * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
+        }
+        df2_cp_async_commit();
+    };
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue_tile(0, 0);
+
+    for (int ht = 0; ht < n_ht; ++ht) {
+        const int cur = ht & 1;
+        const int nxt = cur ^ 1;
+        if (ht + 1 < n_ht) {
+            issue_tile(nxt, ht + 1);
+            df2_cp_async_wait<1>();
+        } else {
+            df2_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (xsum_pack == nullptr) {
+            if (tid < 64) {
+                const int c = tid >> 3, bi = tid & 7;
+                const uint32_t* xp = &stg[cur].X[c][bi * 8];
+                int s = STRATA_DP4A(0x01010101, (int) xp[0], 0);
+                s = STRATA_DP4A(0x01010101, (int) xp[1], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[2], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[3], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[4], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[5], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[6], s);
+                s = STRATA_DP4A(0x01010101, (int) xp[7], s);
+                stg[cur].Xsum[c][bi] = (uint32_t) (uint16_t) (int16_t) s;
+            }
+            __syncthreads();
+        }
+
+        if (active_warp) {
+#pragma unroll
+            for (int bi = 0; bi < 8; ++bi) {
+                const int sw = bi ^ g;
+                const uint32_t w0_lo = stg[cur].W[warp][g][sw * 4 + widx];
+                const uint32_t w1_lo = stg[cur].W[warp][g + 8][sw * 4 + widx];
+                const uint32_t w0_hi = stg[cur].W[warp][g][sw * 4 + 2 + widx];
+                const uint32_t w1_hi = stg[cur].W[warp][g + 8][sw * 4 + 2 + widx];
+                const uint32_t a0 = (w0_lo >> nsh) & 0x0F0F0F0Fu;
+                const uint32_t a1 = (w1_lo >> nsh) & 0x0F0F0F0Fu;
+                const uint32_t a2 = (w0_hi >> nsh) & 0x0F0F0F0Fu;
+                const uint32_t a3 = (w1_hi >> nsh) & 0x0F0F0F0Fu;
+                const uint32_t b0 = stg[cur].X[g][bi * 8 + tig];
+                const uint32_t b1 = stg[cur].X[g][bi * 8 + 4 + tig];
+
+                int32_t d[4];
+                df2_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+
+                const float dw0 = __half2float(__ushort_as_half(stg[cur].Wd[warp][g][bi]));
+                const float dw1 = __half2float(__ushort_as_half(stg[cur].Wd[warp][g + 8][bi]));
+                const float xs0 = stg[cur].Xd[c0][bi];
+                const float xs1 = stg[cur].Xd[c1][bi];
+                const uint32_t pk0 = stg[cur].Xsum[c0][bi];
+                const uint32_t pk1 = stg[cur].Xsum[c1][bi];
+                const int xsum0 = (int) (int16_t) (pk0 & 0xffffu) + (int) (int16_t) (pk0 >> 16);
+                const int xsum1 = (int) (int16_t) (pk1 & 0xffffu) + (int) (int16_t) (pk1 >> 16);
+
+                acc[0] = fmaf(dw0 * xs0, (float) (d[0] - 8 * xsum0), acc[0]);
+                acc[1] = fmaf(dw0 * xs1, (float) (d[1] - 8 * xsum1), acc[1]);
+                acc[2] = fmaf(dw1 * xs0, (float) (d[2] - 8 * xsum0), acc[2]);
+                acc[3] = fmaf(dw1 * xs1, (float) (d[3] - 8 * xsum1), acc[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_warp) {
+        if (c0 < ncols) {
+            sg.y[(size_t) c0 * sg.n_out + row0 + g] = acc[0];
+            sg.y[(size_t) c0 * sg.n_out + row0 + g + 8] = acc[2];
+        }
+        if (c1 < ncols) {
+            sg.y[(size_t) c1 * sg.n_out + row0 + g] = acc[1];
+            sg.y[(size_t) c1 * sg.n_out + row0 + g + 8] = acc[3];
+        }
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) xsum_pack; (void) n_in; (void) ncols; (void) total_rows;
+#endif
+}
+
 // quantize one 32-block of one row to the planar activation layout (a warp: lane = element)
-__device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int lane = threadIdx.x & 31;
     float amax = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -822,18 +1013,30 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
     const int q = __float2int_rn(v * inv);
     xq[(size_t) col * K + blk * 32 + lane] = (int8_t) q;
     if (lane == 0) xd[(size_t) col * (K / 32) + blk] = d;
+    if (xsum != nullptr) {
+        int s = q;
+        s += __shfl_xor_sync(0xffffffffu, s, 8);
+        s += __shfl_xor_sync(0xffffffffu, s, 4);
+        s += __shfl_xor_sync(0xffffffffu, s, 2);
+        s += __shfl_xor_sync(0xffffffffu, s, 1);
+        const int s_hi = __shfl_xor_sync(0xffffffffu, s, 16);
+        if (lane == 0) {
+            xsum[(size_t) col * (K / 32) + blk] =
+                ((uint32_t) (uint16_t) (int16_t) s) | (((uint32_t) (uint16_t) (int16_t) s_hi) << 16);
+        }
+    }
 }
 
 // rows [ncols][K] -> planar; grid (ceil(K / 32 / 8), ncols), 256 threads (a warp per block)
-__global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= K) return;
-    quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd);
+    quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd, xsum);
 }
 
 // RMS norm of row `col` (N values) then the planar quantization of the normalized values; also writes them when xn != null.  One block of 256 per row.
 __global__ void rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
-                                 int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                 int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float red[8];
     float ss = 0.0f;
@@ -848,13 +1051,13 @@ __global__ void rms_quant_kernel(const float* __restrict__ h, const float* __res
         const int i = blk * 32 + lane;
         const float v = h[(size_t) col * N + i] * scale * gamma[i];
         if (xn) xn[(size_t) col * N + i] = v;
-        quant_block(v, blk, col, N, xq, xd);
+        quant_block(v, blk, col, N, xq, xd, xsum);
     }
 }
 
 // conv (as conv_kernel, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 threads
 __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base, int H, int group,
-                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                  int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= H) return;
     const int c = blk * 32 + lane, groups = H / group;
@@ -865,14 +1068,14 @@ __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __re
         const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
         acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
     }
-    quant_block(acc, blk, b, H, xq, xd);
+    quant_block(acc, blk, b, H, xq, xd, xsum);
 }
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
 // One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                                               float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
-                                                              float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                                              float eps, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
@@ -909,7 +1112,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
             const int c = blk * 32 + lane;
             const float y = v[j] * scale * gamma[c];
             if (xn) xn[(size_t) b * H + c] = y;
-            quant_block(y, blk, b, H, xq, xd);
+            quant_block(y, blk, b, H, xq, xd, xsum);
         }
     }
 }
@@ -1000,12 +1203,12 @@ __global__ void kv_ring_bf16_kernel(const float* __restrict__ kin, const float* 
 }
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
-__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd, uint32_t* __restrict__ xsum) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= I) return;
     const size_t i = (size_t) b * I + blk * 32 + lane;
     const float g = gate[i];
-    quant_block(g / (1.0f + __expf(-g)) * up[i], blk, b, I, xq, xd);
+    quant_block(g / (1.0f + __expf(-g)) * up[i], blk, b, I, xq, xd, xsum);
 }
 
 // GGUF Q8_0 blocks (34 bytes: fp16 d, 32 int8) of a [n_out][n_in] matrix -> the tiled qs plane (n_out * n_in bytes) and the tiled d plane; one thread per block
@@ -1138,6 +1341,24 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
+// Philox 4x32-10 matching sampler.cu (used only when prob_meta temp > 0; zero impact on greedy temp == 0)
+__device__ __forceinline__ float df2_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint32_t hi0 = __umulhi(0x9E3779B9u, c0);
+        const uint32_t hi1 = __umulhi(0xBB67AE85u, c2);
+        const uint32_t lo0 = 0x9E3779B9u * c0;
+        const uint32_t lo1 = 0xBB67AE85u * c2;
+        c0 = hi1 ^ c1 ^ (uint32_t) r;
+        c1 = lo1;
+        c2 = hi0 ^ c3;
+        c3 = lo0;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
 // ---- the selector's walk: one block of 256 threads
 template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
@@ -1145,13 +1366,16 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
                               int32_t* __restrict__ out_tok2, float* __restrict__ out_prob2,
                               int32_t* __restrict__ out_tok3, float* __restrict__ out_prob3,
-                              int32_t* __restrict__ out_tok4, float* __restrict__ out_prob4) {
+                              int32_t* __restrict__ out_tok4, float* __restrict__ out_prob4,
+                              const int32_t* __restrict__ anchor_pos, const int32_t* __restrict__ prob_meta,
+                              int32_t* __restrict__ out_q) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
+    const float prob_temp = (prob_meta != nullptr) ? __int_as_float(prob_meta[0]) : 0.0f;
     for (int i = 0; i < rows; ++i) {
         if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
         else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
@@ -1186,17 +1410,85 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
                 else if (v > bv3) { bv4 = bv3; bj4 = bj3; bv3 = v; bj3 = j; }
                 else if (v > bv4) { bv4 = v; bj4 = j; }
             }
-            float z = 0.0f;
-            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
-            if (out_tok2 != nullptr) out_tok2[i] = tok[i * kDf2TopK + bj2];
-            if (out_prob2 != nullptr) out_prob2[i] = __expf(bv2 - bv) / z;
-            if (out_tok3 != nullptr) out_tok3[i] = tok[i * kDf2TopK + bj3];
-            if (out_prob3 != nullptr) out_prob3[i] = __expf(bv3 - bv) / z;
-            if (out_tok4 != nullptr) out_tok4[i] = tok[i * kDf2TopK + bj4];
-            if (out_prob4 != nullptr) out_prob4[i] = __expf(bv4 - bv) / z;
-            prev = out_tok[i];
+            if (prob_temp > 0.0f) {
+                // Wave 2A: temperature-scaled softmax over Top-16 sc[0..15], export (id, q_prob) to out_q
+                // (kSpecQStride = 128 int32s: ids[0..15], -1 at [16], float probs at [64..79]), sample d_i ~ q_16,
+                // and report PRE-DRAW temperature-1 confidence 1/z_raw as out_prob[i] (zero-bias window-length
+                // gating invariant AND prevents temp < 1 sharpening from inflating T and cold CPU MoE misses!).
+                float z_raw = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j)
+                    z_raw += isfinite(sc[j]) ? __expf(sc[j] - bv) : 0.0f;
+                const float conf_raw = (z_raw > 0.0f) ? (1.0f / z_raw) : 1.0f;
+                const float inv_t = 1.0f / prob_temp;
+                double z = 0.0;
+                for (int j = 0; j < kDf2TopK; ++j) {
+                    const float wj = isfinite(sc[j]) ? __expf((sc[j] - bv) * inv_t) : 0.0f;
+                    sc[j] = wj;
+                    z += (double) wj;
+                }
+                int32_t* qrow = out_q != nullptr ? (out_q + (size_t) i * 128) : nullptr;
+                float* qpr = qrow != nullptr ? reinterpret_cast<float*>(qrow + 64) : nullptr;
+                if (!(z > 0.0)) {
+                    if (qrow != nullptr) {
+                        qrow[0] = tok[i * kDf2TopK + bj];
+                        qrow[1] = -1;
+                        qpr[0] = 1.0f;
+                    }
+                    out_tok[i] = tok[i * kDf2TopK + bj];
+                    out_prob[i] = 1.0f;
+                    if (out_tok2 != nullptr) out_tok2[i] = tok[i * kDf2TopK + bj2];
+                    if (out_prob2 != nullptr) out_prob2[i] = 0.0f;
+                    if (out_tok3 != nullptr) out_tok3[i] = tok[i * kDf2TopK + bj3];
+                    if (out_prob3 != nullptr) out_prob3[i] = 0.0f;
+                    if (out_tok4 != nullptr) out_tok4[i] = tok[i * kDf2TopK + bj4];
+                    if (out_prob4 != nullptr) out_prob4[i] = 0.0f;
+                } else {
+                    const double inv_z = 1.0 / z;
+                    const uint64_t seed = (uint64_t) (uint32_t) prob_meta[1] | ((uint64_t) (uint32_t) prob_meta[2] << 32);
+                    const uint64_t pos = (uint64_t) (int64_t) ((anchor_pos != nullptr ? *anchor_pos : 0) + i);
+                    const float u = df2_philox_uniform(seed, pos | (1ull << 61));
+                    double cum = 0.0;
+                    int pick_j = bj, last_nz = bj;
+                    bool picked = false;
+                    for (int j = 0; j < kDf2TopK; ++j) {
+                        const float pjf = (float) ((double) sc[j] * inv_z);
+                        if (qrow != nullptr) {
+                            qrow[j] = tok[i * kDf2TopK + j];
+                            qpr[j] = pjf;
+                        }
+                        if (pjf > 0.0f) {
+                            last_nz = j;
+                            if (!picked) {
+                                cum += (double) pjf;
+                                if ((double) u < cum) { pick_j = j; picked = true; }
+                            }
+                        }
+                    }
+                    if (!picked) pick_j = last_nz;
+                    if (qrow != nullptr) qrow[kDf2TopK] = -1;
+                    out_tok[i] = tok[i * kDf2TopK + pick_j];
+                    out_prob[i] = conf_raw;
+                    if (out_tok2 != nullptr) out_tok2[i] = tok[i * kDf2TopK + bj2];
+                    if (out_prob2 != nullptr) out_prob2[i] = (float) ((double) sc[bj2] * inv_z);
+                    if (out_tok3 != nullptr) out_tok3[i] = tok[i * kDf2TopK + bj3];
+                    if (out_prob3 != nullptr) out_prob3[i] = (float) ((double) sc[bj3] * inv_z);
+                    if (out_tok4 != nullptr) out_tok4[i] = tok[i * kDf2TopK + bj4];
+                    if (out_prob4 != nullptr) out_prob4[i] = (float) ((double) sc[bj4] * inv_z);
+                }
+                prev = out_tok[i];
+            } else {
+                float z = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                out_tok[i] = tok[i * kDf2TopK + bj];
+                out_prob[i] = 1.0f / z;
+                if (out_tok2 != nullptr) out_tok2[i] = tok[i * kDf2TopK + bj2];
+                if (out_prob2 != nullptr) out_prob2[i] = __expf(bv2 - bv) / z;
+                if (out_tok3 != nullptr) out_tok3[i] = tok[i * kDf2TopK + bj3];
+                if (out_prob3 != nullptr) out_prob3[i] = __expf(bv3 - bv) / z;
+                if (out_tok4 != nullptr) out_tok4[i] = tok[i * kDf2TopK + bj4];
+                if (out_prob4 != nullptr) out_prob4[i] = __expf(bv4 - bv) / z;
+                prev = out_tok[i];
+            }
         }
         __syncthreads();
     }
@@ -1472,7 +1764,8 @@ bool df2_attn_tc_supported() {
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch) {
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                   uint32_t* xsum) {
 #if !defined(__HIPCC__)
     if (df2_attn_tc_supported()) {
         attn_part_tc_kernel<false><<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
@@ -1483,22 +1776,23 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
         check("attn_part");
     }
-    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, xsum);
     check("attn_merge");
 }
 
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                        int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch) {
+                        int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                        uint32_t* xsum) {
     attn_part_tc_kernel<true><<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
     check("attn_part_tc_bf16");
-    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, xsum);
     check("attn_merge");
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, uint32_t* xsum) {
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    conv_rms_quant_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    conv_rms_quant_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, xsum);
     check("conv_rms_quant");
 }
 
@@ -1562,7 +1856,25 @@ static int df2_q4_auto(int rows) {
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
+static bool df2_q4_tc_supported() {
+#if !defined(__HIPCC__)
+    static const bool tc_ok = [] {
+        if (const char* e = std::getenv("STRATA_DF2_Q4_TC"); e && e[0] == '0') return false;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major >= 8;
+    }();
+    return tc_ok;
+#else
+    return false;
+#endif
+}
+
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, const uint32_t* xsum) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 8) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
@@ -1576,11 +1888,17 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     segs.n = n;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
-    if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
-        static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
-        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
-#define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
+    if (mats[0].q4) {   // the Q4_0 pack: Ampere sm_80+ m16n8k32 INT8 TC for ncols == 8 (default on), else dp4a rows-a-warp variants
+        static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
+        int v4 = g_gemm_variant != 0 ? g_gemm_variant
+                 : tune4 >= 10       ? tune4
+                 : tune4 != 0        ? 1
+                 : (ncols == 8 && df2_q4_tc_supported()) ? (rows >= 2048 ? 50 : 51)
+                                                         : DF2_Q4_AUTO(rows);
+#define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols); break;
         switch (v4) {
+            case 50: gemm4_tc_kernel<4><<<(rows + 63) / 64, 128, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols, rows); break;
+            case 51: gemm4_tc_kernel<2><<<(rows + 31) / 32, 64, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols, rows); break;
             DF2_ROWS4_CASE(10, 4, 4, 2)
             DF2_ROWS4_CASE(11, 4, 2, 2)
             DF2_ROWS4_CASE(12, 4, 1, 2)
@@ -1617,9 +1935,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             DF2_ROWS4_CASE(43, 4, 4, 1)
             DF2_ROWS4_CASE(44, 8, 1, 1)
             DF2_ROWS4_CASE(45, 1, 8, 1)
-            case 2: gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
-            default: if (rows % 32 == 0) gemm4_kernel<4><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-                     else gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            case 2: gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols); break;
+            default: if (rows % 32 == 0) gemm4_kernel<4><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols);
+                     else gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols);
                      break;
         }
         check("gemm4");
@@ -1667,23 +1985,23 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q4_tile");
 }
 
-void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream) {
-    quant_rows_kernel<<<dim3((K / 32 + 7) / 8, ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
+void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream, uint32_t* xsum) {
+    quant_rows_kernel<<<dim3((K / 32 + 7) / 8, ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd, xsum);
     check("quant_rows");
 }
 
-void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
-    rms_quant_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
+void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream, uint32_t* xsum) {
+    rms_quant_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd, xsum);
     check("rms_quant");
 }
 
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
-    conv_quant_kernel<<<dim3((H / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, uint32_t* xsum) {
+    conv_quant_kernel<<<dim3((H / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd, xsum);
     check("conv_quant");
 }
 
-void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
-    swiglu_quant_kernel<<<dim3((I / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream, uint32_t* xsum) {
+    swiglu_quant_kernel<<<dim3((I / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd, xsum);
     check("swiglu_quant");
 }
 
@@ -1707,10 +2025,11 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
                 int32_t* out_tok2, float* out_prob2,
                 int32_t* out_tok3, float* out_prob3,
-                int32_t* out_tok4, float* out_prob4) {
+                int32_t* out_tok4, float* out_prob4,
+                const int32_t* anchor_pos, const int32_t* prob_meta, int32_t* out_q) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4);
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4, anchor_pos, prob_meta, out_q);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2, out_tok3, out_prob3, out_tok4, out_prob4, anchor_pos, prob_meta, out_q);
     check("select");
 }
 

@@ -3201,6 +3201,8 @@ __device__ __forceinline__ bool tp_interval(float s, float2 kn, float P, float Q
 
 // The key norms (upper bounds): per pooled block |tf32(k)| and |tf32(k - tf32(k))|, the split block_scores_tc_kernel
 // makes, in double with every operation rounded up; a non-finite norm becomes +inf (its blocks are never bounded).
+// When pooled_f16 is true, every finite FP16 key has at most 10 explicit mantissa bits and is exact in TF32, so
+// k - tf32(k) == 0 identically -> short-circuit kl = 0.0f (non-finite FP16 still sets kh = +inf -> unbounded).
 __global__ void __launch_bounds__(256) tp_keys_kernel(const float* __restrict__ pooled, int64_t n_blocks,
                                                       float2* __restrict__ kn, bool pooled_f16 = false) {
     const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -3212,19 +3214,22 @@ __global__ void __launch_bounds__(256) tp_keys_kernel(const float* __restrict__ 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float h = __uint_as_float(tf32_hi(x[j]));
-        const float l = __uint_as_float(tf32_hi(x[j] - h));
         sh = __dadd_ru(sh, __dmul_ru((double) h, (double) h));
-        sl = __dadd_ru(sl, __dmul_ru((double) l, (double) l));
+        if (!pooled_f16) {
+            const float l = __uint_as_float(tf32_hi(x[j] - h));
+            sl = __dadd_ru(sl, __dmul_ru((double) l, (double) l));
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-        sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+        if (!pooled_f16) sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
     }
     if (lane == 0) {
-        float kh = __double2float_ru(__dsqrt_ru(sh)), kl = __double2float_ru(__dsqrt_ru(sl));
+        float kh = __double2float_ru(__dsqrt_ru(sh));
+        float kl = pooled_f16 ? 0.0f : __double2float_ru(__dsqrt_ru(sl));
         if (!(kh <= FLT_MAX)) kh = tp_inf();
-        if (!(kl <= FLT_MAX)) kl = tp_inf();
+        if (!pooled_f16 && !(kl <= FLT_MAX)) kl = tp_inf();
         kn[b] = make_float2(kh, kl);
     }
 }

@@ -91,17 +91,22 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream);
 
-// ---- TP=2 VOCAB-PARALLEL BAR1 P2P HEAD PICK (in-graph greedy + penalized + Top-64 shortlist sampler, and post-graph P2P).
+// ---- TP=2 VOCAB-PARALLEL BAR1 P2P HEAD PICK (in-graph greedy + penalized + Top-64 shortlist + probabilistic rejection sampler).
 constexpr int kTpHeadMaxHistLen = 512;
+constexpr int kTpHeadMaxSpecQ = 64;
 struct TpHeadSampleCfg {
     SamplerParams sp0;
     SamplerParams sp1;
     int32_t fork = 0;
-    int32_t active = 0;     // 0: unpenalized greedy argmax; 1: Top-k P2P shortlist (+ optional penalties)
-    int32_t n_vocab = 0;    // full unsharded vocabulary size (e.g. 248320)
-    int32_t hist_len = 0;   // > 0 when (const int32_t*)(cfg + 1) holds T * hist_len penalty history ints
-    uint32_t seq = 0;       // monotonic P2P sequence counter for p2p_head_flag(0)
-    int32_t multi_sib = 0;  // 1: rows [fork..T) are independent sibling leaves at pos0 + parent + 1
+    int32_t active = 0;        // 0: unpenalized greedy argmax; 1: Top-k P2P shortlist (+ optional penalties)
+    int32_t n_vocab = 0;       // full unsharded vocabulary size (e.g. 248320)
+    int32_t hist_len = 0;      // > 0 when (const int32_t*)(cfg + 1) holds T * hist_len penalty history ints
+    uint32_t seq = 0;          // monotonic P2P sequence counter for p2p_head_flag(0)
+    int32_t multi_sib = 0;     // 1: rows [fork..T) are independent sibling leaves at pos0 + parent + 1
+    int32_t spec_nq = 0;       // > 0: probabilistic rejection sampling for rows [0..spec_nq), point mass for [spec_nq..T-1)
+    int32_t spec_q_off = 0;    // int32 offset from (cfg + 1) to spec payload: dtok[T-1], then spec_nq rows of (id[q_k], prob[q_k])
+    int32_t spec_q_k = 0;      // entries per q row in payload (16 for DFlash2, up to 64 for MTP)
+    int32_t spec_pad = 0;
 };
 
 size_t tp2_head_sample_scratch_bytes(int max_rows);
@@ -120,7 +125,8 @@ bool sample_tokens_tp2_p2p(const float* logits0, int local_n0, int row_off0, voi
                            int n_tokens, int full_vocab, const int* hist0_dev, const int* hist1_dev,
                            int history_len, const SamplerParams& p0, const SamplerParams& p1, int fork,
                            uint32_t seq, void* local_out0, void* local_out1, void* scratch0, void* scratch1,
-                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib = false);
+                           void* p2p_arg0, uint32_t* p2p_flag0, int* out0_mapped, bool multi_sib = false,
+                           const int32_t* spec_pay_m = nullptr, int spec_nq = 0, int spec_q_k = 0);
 
 // #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
 // tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).

@@ -161,6 +161,14 @@ public:
     int32_t last_top4(int i) const { return (i >= 0 && i < kDrafts) ? last_tok4_[i] : -1; }
     float last_top4_prob(int i) const { return (i >= 0 && i < kDrafts) ? last_prob4_[i] : 0.0f; }
 
+    /// Wave 2A: 100% lossless Top-16 probabilistic draft sampling (STRATA_DF2_PROB_SAMPLE, default 1 when temp > 0, =0 disables;
+    /// zero change on greedy temp <= 0). Exports Top-16 q_16 in Verifier::set_spec_q() kSpecQStride format while still reporting
+    /// pre-draw max(q_16) in `probs[]` for zero-bias window-length gating.
+    static bool prob_sample_enabled();
+    void set_sampling(float temperature, uint64_t seed);
+    bool prob_active() const { return prob_temp_ > 0.0f; }
+    const int32_t* spec_q() const { return prob_active() ? h_out_q_ : nullptr; }
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -188,8 +196,8 @@ private:
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
-    /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
-    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
+    /// planar Q8/Q4 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, const uint32_t* xsum = nullptr);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
@@ -231,7 +239,8 @@ private:
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
-    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens, probs, top2..4, then 7 x kSpecQStride Top-16 q rows
+    int32_t* h_out_q_ = nullptr;    ///< host pointer to the 7 x 128 Top-16 q rows inside h_out_
     float* hp_out_ = nullptr;
     float *kring_[8] = {}, *vring_[8] = {};
     bool kv_bf16_ = false;          ///< BF16 KV ring on sm_80+ TC attention (100% bit-exact, saves 40.3 MiB VRAM)
@@ -242,8 +251,10 @@ private:
     uint8_t* xil_ = nullptr;        ///< their interleaved copy (the head's native_mmvq_il kernel, CUDA)
     uint8_t* xqp_ = nullptr;        ///< planar activations of the drafter's own GEMMs (kernels/dflash2.hpp)
     float* xdp_ = nullptr;
+    uint32_t* xsp_ = nullptr;       ///< precomputed packed int16 half-block sums for Q4_0 GEMM (block path)
     uint8_t* xqc_ = nullptr;        ///< the same for the context update, which runs beside the block
     float* xdc_ = nullptr;
+    uint32_t* xsc_ = nullptr;       ///< precomputed packed int16 half-block sums for Q4_0 GEMM (context path)
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
     cudaStream_t ctx_pre_cs_ = nullptr; ///< low-priority stream for Layer-45 overlapped context update (never preempts Verifier)
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[8] = {};
@@ -252,7 +263,9 @@ private:
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_prob2_ = nullptr, *out_prob3_ = nullptr, *out_prob4_ = nullptr;
-    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_tok2_ = nullptr, *out_tok3_ = nullptr, *out_tok4_ = nullptr;
+    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_tok2_ = nullptr, *out_tok3_ = nullptr, *out_tok4_ = nullptr, *out_q_ = nullptr;
+    float prob_temp_ = 0.0f;        ///< Wave 2A: > 0 when Top-16 probabilistic draft sampling is active
+    uint64_t prob_seed_ = 0;
     int32_t last_tok2_[kDrafts] = {}, last_tok3_[kDrafts] = {}, last_tok4_[kDrafts] = {};
     float last_prob2_[kDrafts] = {}, last_prob3_[kDrafts] = {}, last_prob4_[kDrafts] = {};
     uint32_t* topscratch_ = nullptr;
@@ -300,7 +313,7 @@ private:
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, const uint32_t* xsum = nullptr);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid

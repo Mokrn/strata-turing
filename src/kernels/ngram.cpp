@@ -16,9 +16,14 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -127,12 +132,43 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 }
 
 namespace {
-const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+alignas(16) const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+inline void ple_prefetch_row(const uint8_t* p) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_prefetch((const char*) p, _MM_HINT_T0);
+    _mm_prefetch((const char*) (p + 64), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+    __builtin_prefetch(p + 64, 0, 3);
+#else
+    (void) p;
+#endif
+}
 }
 
 int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
 
 void iq4nl_dequant_row(const uint8_t* row, float* out160) {
+#if defined(__AVX2__)
+    const __m128i lut = _mm_load_si128((const __m128i*) kIq4Nl);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 18;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const __m256 vd = _mm256_set1_ps(f32_from_f16(dbits));
+        const __m128i q = _mm_loadu_si128((const __m128i*) (blk + 2));
+        // SPLIT HALVES: qs[j] holds elements j and j+16, not 2j and 2j+1.
+        const __m128i lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask));
+        const __m128i hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask));
+        float* dst = out160 + b * 32;
+        _mm256_storeu_ps(dst + 0, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8))));
+        _mm256_storeu_ps(dst + 8, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)))));
+        _mm256_storeu_ps(dst + 16, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8))));
+        _mm256_storeu_ps(dst + 24, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)))));
+    }
+#else
     for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
         uint16_t dbits;
@@ -145,6 +181,7 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
             out160[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
         }
     }
+#endif
 }
 
 namespace {
@@ -249,6 +286,10 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
+#if defined(__linux__)
+    void* anon_data = nullptr;
+    size_t anon_bytes = 0;
+#endif
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
     mutable uint64_t bytes_read = 0;
@@ -459,55 +500,162 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             (void) sink;
         }
 #else
-        const uint64_t page = 4096;
-        const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
+        bool loaded_thp = false;
+#if defined(__linux__)
+        const char* hp_env = std::getenv("STRATA_PLE_HUGEPAGE");
+        const bool use_hugepage = (hp_env == nullptr || hp_env[0] != '0');
+        constexpr uint64_t kHugePage = 2ull << 20;
+        if (use_hugepage && need >= kHugePage && need <= (uint64_t) std::numeric_limits<size_t>::max() - 2 * kHugePage) {
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            const size_t alloc_size = (size_t) ((need + kHugePage - 1) & ~(kHugePage - 1));
+            const size_t map_len = alloc_size + (size_t) kHugePage;
+            void* raw_map = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw_map != MAP_FAILED) {
+                const uintptr_t base = (uintptr_t) raw_map;
+                const uintptr_t aligned = (base + (uintptr_t) (kHugePage - 1)) & ~(uintptr_t) (kHugePage - 1);
+                const size_t lead = (size_t) (aligned - base);
+                const size_t tail = map_len - lead - alloc_size;
+                if (lead > 0) munmap((void*) base, lead);
+                if (tail > 0) munmap((void*) (aligned + alloc_size), tail);
+                void* anon = (void*) aligned;
+#ifdef MADV_HUGEPAGE
+                (void) madvise(anon, alloc_size, MADV_HUGEPAGE);
+#endif
+                const int fd = ::open(gguf_path.c_str(), O_RDONLY);
+                if (fd >= 0) {
+                    constexpr uint64_t kPiece = 64ull << 20;
+                    const uint64_t pieces = (need + kPiece - 1) / kPiece;
+                    const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                    std::atomic<uint64_t> next{0};
+                    std::atomic<bool> read_ok{true};
+                    auto load_piece = [&] {
+                        for (uint64_t i; read_ok.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < pieces;) {
+                            const uint64_t off = i * kPiece;
+                            const uint64_t len = std::min<uint64_t>(kPiece, need - off);
+                            uint8_t* dst = (uint8_t*) anon + off;
+                            uint64_t done = 0;
+                            while (done < len) {
+                                const ssize_t r = ::pread(fd, dst + done, (size_t) (len - done),
+                                                          (off_t) (table_offset + off + done));
+                                if (r < 0) {
+                                    if (errno == EINTR) continue;
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                if (r == 0) {
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                done += (uint64_t) r;
+                            }
+                            (void) posix_fadvise(fd, (off_t) (table_offset + off), (off_t) len, POSIX_FADV_DONTNEED);
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    for (unsigned ti = 0; ti < threads; ++ti) pool.emplace_back(load_piece);
+                    for (auto& th : pool) th.join();
+                    (void) posix_fadvise(fd, (off_t) table_offset, (off_t) need, POSIX_FADV_DONTNEED);
+                    ::close(fd);
+                    if (read_ok.load(std::memory_order_relaxed)) {
+                        (void) mprotect(anon, alloc_size, PROT_READ);
+                        struct rlimit rl {};
+                        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+                            (uint64_t) rl.rlim_cur < alloc_size && rl.rlim_max > rl.rlim_cur) {
+                            const rlim_t room = (rlim_t) alloc_size + ((rlim_t) 1 << 30);
+                            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+                            struct rlimit up = rl;
+                            up.rlim_cur = want;
+                            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+                                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+                        }
+                        if (mlock(anon, alloc_size) == 0) {
+                            impl_->locked = true;
+                        } else {
+                            const int why = errno;
+                            struct rlimit now {};
+                            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY &&
+                                (uint64_t) now.rlim_cur < alloc_size)
+                                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
+                                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
+                                             (double) alloc_size / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
+                            else
+                                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                                     "but may be reclaimed\n", std::strerror(why));
+                        }
+                        impl_->anon_data = anon;
+                        impl_->anon_bytes = alloc_size;
+                        impl_->data = (const uint8_t*) anon;
+                        delete impl_->file;
+                        impl_->file = nullptr;
+                        std::fprintf(stderr, "strata: PLE table (%.1f GiB) loaded into anonymous 2 MiB THP RAM (STRATA_PLE_HUGEPAGE=0 disables)\n",
+                                     (double) need / (1ull << 30));
+                        loaded_thp = true;
+                    } else {
+                        std::fprintf(stderr, "strata: PLE THP pread failed: falling back to file mmap\n");
+                        munmap(anon, alloc_size);
+                    }
+                } else {
+                    std::fprintf(stderr, "strata: PLE THP open failed (%s): falling back to file mmap\n", std::strerror(errno));
+                    munmap(anon, alloc_size);
+                }
+            } else {
+                std::fprintf(stderr, "strata: PLE THP anonymous mmap failed (%s): falling back to file mmap\n", std::strerror(errno));
+            }
         }
-        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
-        // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
-        struct rlimit rl {};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
-            rl.rlim_max > rl.rlim_cur) {
-            const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
-            struct rlimit up = rl;
-            up.rlim_cur = want;
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
-                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
-        }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
-        } else {
-            const int why = errno;
-            struct rlimit now {};
-            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
-                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
-                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
-                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
-                             (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
-            else
-                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                     "but may be reclaimed\n", std::strerror(why));
+#endif
+        if (!loaded_thp) {
+            const uint64_t page = 4096;
+            const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
+            const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
+            // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
+            // and mlock only pins them.
+            {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::thread> pool;
+                for (unsigned ti = 0; ti < threads; ++ti) pool.emplace_back(touch);
+                for (auto& th : pool) th.join();
+            }
+            // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
+            // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
+                rl.rlim_max > rl.rlim_cur) {
+                const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
+                const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+                struct rlimit up = rl;
+                up.rlim_cur = want;
+                if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+                    std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                                 (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+            }
+            if (mlock((const void*) a0, a1 - a0) == 0) {
+                impl_->locked = true;
+            } else {
+                const int why = errno;
+                struct rlimit now {};
+                if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
+                    std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                                         "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
+                                         "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
+                                 (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
+                else
+                    std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                         "but may be reclaimed\n", std::strerror(why));
+            }
         }
 #endif
         impl_->faulted = true;
@@ -557,6 +705,13 @@ void PleTable::close() {
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
     impl_->mode = PleIo::Mmap;
+#if defined(__linux__)
+    if (impl_->anon_data != nullptr) {
+        munmap(impl_->anon_data, impl_->anon_bytes);
+        impl_->anon_data = nullptr;
+        impl_->anon_bytes = 0;
+    }
+#endif
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
@@ -572,6 +727,13 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
+#if defined(__linux__)
+    if (impl_->anon_data != nullptr) {
+        (void) munlock(impl_->anon_data, impl_->anon_bytes);
+        impl_->locked = false;
+        return true;
+    }
+#endif
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
     impl_->locked = false;
     return true;
@@ -709,8 +871,10 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
+    constexpr size_t kPfDist = 12;  // rows ahead to software-prefetch (+0 and +64 B) for random RAM gathers
+    const bool in_ram = impl_->locked || impl_->faulted;
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -737,7 +901,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -752,15 +915,24 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         std::atomic<uint64_t> valid_rows{0};
         if (in_ram) {
             // --ple-io ram already faulted/locked every page into RAM: skip 32K+ per-row madvise syscalls and run ONE
-            // thread-team pass over the whole batch.
+            // thread-team pass over the whole batch with software prefetching.
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
+                const size_t pf0 = std::min(hi, lo + kPfDist);
+                for (size_t p = lo; p < pf0; ++p)
+                    if (rows[p] < n_rows) ple_prefetch_row(data + (size_t) rows[p] * rb);
                 uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                for (size_t i = lo; i < hi; ++i) {
+                    if (i + kPfDist < hi) {
+                        const uint32_t pr = rows[i + kPfDist];
+                        if (pr < n_rows) ple_prefetch_row(data + (size_t) pr * rb);
+                    }
+                    ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                }
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
@@ -797,6 +969,33 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
         return true;
     }
+    if (impl_->data != nullptr && in_ram) {
+        // --ple-io ram fast path for small/decode batches: zero madvise syscalls, zero per-row recursive_mutex lock/unlock,
+        // and 12-row ahead software prefetching (+0 and +64 B).
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        const size_t pf0 = std::min(n, kPfDist);
+        for (size_t p = 0; p < pf0; ++p)
+            if (rows[p] < n_rows) ple_prefetch_row(data + (size_t) rows[p] * rb);
+        uint64_t ok = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i + kPfDist < n) {
+                const uint32_t pr = rows[i + kPfDist];
+                if (pr < n_rows) ple_prefetch_row(data + (size_t) pr * rb);
+            }
+            const uint32_t r = rows[i];
+            float* dst = out + i * PLE_HEAD_DIM;
+            if (r >= n_rows) {
+                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            } else {
+                impl_->decode(data + (size_t) r * rb, dst);
+                ++ok;
+            }
+        }
+        impl_->bytes_read += ok * (uint64_t) rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
@@ -818,6 +1017,7 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
         in_ram = impl_->locked || impl_->faulted;
     }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    constexpr size_t kPfDist = 12;
     auto copy_row = [data, n_rows](uint32_t row, uint8_t* o) {
         if (row >= n_rows) {
             // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
@@ -832,7 +1032,8 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
         }
     };
     const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (n >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned thr_cap = (n >= 4096) ? 16u : 8u;
+    const unsigned n_thr = (n >= 1024 && max_thr > 1) ? std::min(thr_cap, max_thr) : 1u;
     if (n_thr > 1u) {
         constexpr size_t kWin = 4096;
         auto hint = [&](size_t a, size_t b) {
@@ -858,25 +1059,41 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
         };
         if (in_ram) {
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+#if defined(__linux__)
+            // Unpin tid==0 as well as spawned workers during the gather so all threads can spread across cores,
+            // then restore the caller's original affinity mask on exit.
+            cpu_set_t prev_mask;
+            const bool restore_self = (sched_getaffinity(0, sizeof(prev_mask), &prev_mask) == 0);
+            {
+                cpu_set_t all;
+                CPU_ZERO(&all);
+                const unsigned lim = std::min<unsigned>(max_thr, CPU_SETSIZE);
+                for (unsigned c = 0; c < lim; ++c) CPU_SET(c, &all);
+                (void) sched_setaffinity(0, sizeof(all), &all);
+            }
+#endif
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
-#if defined(__linux__)
-                if (tid > 0) {
-                    cpu_set_t all;
-                    CPU_ZERO(&all);
-                    const unsigned lim = std::min<unsigned>(max_thr, CPU_SETSIZE);
-                    for (unsigned c = 0; c < lim; ++c) CPU_SET(c, &all);
-                    (void) sched_setaffinity(0, sizeof(all), &all);
-                }
-#endif
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
-                for (size_t i = lo; i < hi; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
+                const size_t pf0 = std::min(hi, lo + kPfDist);
+                for (size_t p = lo; p < pf0; ++p)
+                    if (rows[p] < n_rows) ple_prefetch_row(data + (size_t) rows[p] * PLE_ROW_BYTES);
+                for (size_t i = lo; i < hi; ++i) {
+                    if (i + kPfDist < hi) {
+                        const uint32_t pr = rows[i + kPfDist];
+                        if (pr < n_rows) ple_prefetch_row(data + (size_t) pr * PLE_ROW_BYTES);
+                    }
+                    copy_row(rows[i], out + i * PLE_ROW_BYTES);
+                }
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
             work(0u);
             for (auto& th : workers) th.join();
+#if defined(__linux__)
+            if (restore_self) (void) sched_setaffinity(0, sizeof(prev_mask), &prev_mask);
+#endif
         } else {
             hint(0, std::min(n, kWin));
             for (size_t w = 0; w < n; w += kWin) {
@@ -899,6 +1116,17 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                     for (auto& th : workers) th.join();
                 }
             }
+        }
+    } else if (in_ram) {
+        const size_t pf0 = std::min(n, kPfDist);
+        for (size_t p = 0; p < pf0; ++p)
+            if (rows[p] < n_rows) ple_prefetch_row(data + (size_t) rows[p] * PLE_ROW_BYTES);
+        for (size_t i = 0; i < n; ++i) {
+            if (i + kPfDist < n) {
+                const uint32_t pr = rows[i + kPfDist];
+                if (pr < n_rows) ple_prefetch_row(data + (size_t) pr * PLE_ROW_BYTES);
+            }
+            copy_row(rows[i], out + i * PLE_ROW_BYTES);
         }
     } else {
         for (size_t i = 0; i < n; ++i) copy_row(rows[i], out + i * PLE_ROW_BYTES);
