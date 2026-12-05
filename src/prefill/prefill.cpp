@@ -1577,6 +1577,7 @@ struct Prefill::Impl {
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
+    float *cd_omega = nullptr;                                         // Looped adapter per-token LoopCD omega [T]
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -2800,8 +2801,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
         m.R_m0 = o.take<float>(T * D, ok);
+        m.cd_omega = o.take<float>(T, ok);
     } else {
-        m.R_anchor = m.R_mprev = m.R_m0 = nullptr;
+        m.R_anchor = m.R_mprev = m.R_m0 = m.cd_omega = nullptr;
     }
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
@@ -3711,12 +3713,12 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
         f(T * D);
     }
     const bool hcr = pf_hc_region();
@@ -3799,6 +3801,22 @@ void Prefill::set_tp(core::TpComm* tp, int rank, const int32_t* peer_res, Prefil
         impl_->tp_rank = rank;
         impl_->tp_peer_res = peer_res;
         impl_->tp_peer = peer_pf;
+    }
+}
+void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking) {
+    const auto& la = strata::kernels::loop_adapter();
+    const bool bypass = la.loaded() && passes == 1;
+    auto apply = [&](Prefill* p) {
+        if (p == nullptr) return;
+        p->loop_req_set_ = true;
+        p->loop_bypass_ = bypass;
+        p->loop_cd_omega_ = cd_omega;
+        p->loop_cd_thinking_ = cd_thinking;
+        p->loop_cd_in_thinking_ = in_thinking;
+    };
+    for (Prefill* p = this; p != nullptr; p = p->next_) {
+        apply(p);
+        if (p->tp_peer_ != nullptr) apply(p->tp_peer_);
     }
 }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
@@ -4420,6 +4438,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
+    const auto& la_pf = strata::kernels::loop_adapter();
+    const bool loop_on = la_pf.loaded() && !loop_bypass_;
+    const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
+    const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
+    std::vector<float> cd_omega_host;
+    if (eff_cd_omega != 0.0f) {
+        cd_omega_host.resize((size_t) n, 0.0f);
+        strata::kernels::loop_cd_fill_omega(tokens, n, eff_cd_omega, eff_cd_thinking, la_pf.think_start_id,
+                                            la_pf.think_end_id, loop_cd_in_thinking_, cd_omega_host.data());
+    }
+    bool chunk_think_state = loop_cd_in_thinking_;
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
@@ -4627,8 +4656,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
 
-        const auto loop_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
-        const bool loop_on = strata::kernels::loop_adapter().loaded();
+        const bool chunk_think_before = chunk_think_state;
+        if (next_ != nullptr && loop_on && eff_cd_thinking) {
+            chunk_think_state = strata::kernels::loop_think_state_after(
+                tokens + c0, T, la_pf.think_start_id, la_pf.think_end_id, chunk_think_before);
+        }
+        if (eff_cd_omega != 0.0f && m.cd_omega != nullptr) {
+            if (cudaMemcpyAsync(m.cd_omega, cd_omega_host.data() + c0, (size_t) T * sizeof(float), cudaMemcpyHostToDevice, m.cs) !=
+                cudaSuccess) {
+                err = "prefill: LoopCD per-token omega upload failed";
+                return false;
+            }
+        }
+        const auto loop_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
@@ -7810,20 +7850,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && strata::kernels::loop_adapter().cd_omega != 0.0f) {
+                        if (pass == 0 && eff_cd_omega != 0.0f) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
-                        if (pass == strata::kernels::loop_adapter().num_passes - 1 &&
-                            strata::kernels::loop_adapter().cd_omega != 0.0f) {
-                            strata::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, strata::kernels::loop_adapter().cd_omega,
-                                                            (int) T, m.cs);
+                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
+                            strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                 }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&   // DFlash2: this layer's completed output, mean of the streams
-                    strata::kernels::loop_tap_pass(stp, strata::kernels::loop_adapter()))   // (a looped core: its final pass)
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))   // (a looped core: its final pass)
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
 #endif
@@ -7883,6 +7921,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->hand_pieces_ = hp;
             next_->single_chunk_ = single_chunk;
             next_->pipe_chunked_ = pipe_chunked;
+            next_->loop_cd_in_thinking_ = chunk_think_before;
             if (handoff_pipe_worker()) {
                 if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
                 next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0] {
@@ -9684,9 +9723,17 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         impl_->tp_step_cur = 0;
         impl_->tp_peer->impl_->tp_step_cur = 0;
         impl_->tp->reset_main_flags_async(impl_->cs, impl_->tp_peer->impl_->cs, 0);
+        const auto& la_tp = strata::kernels::loop_adapter();
+        bool tp_think_state = loop_cd_in_thinking_;
         for (int64_t off = 0; off < n; off += step_C) {
             if (should_stop && should_stop()) { err = "cancelled"; body_ok = false; break; }
             const int64_t sub_n = std::min(step_C, n - off);
+            loop_cd_in_thinking_ = tp_think_state;
+            impl_->tp_peer->loop_cd_in_thinking_ = tp_think_state;
+            if (la_tp.loaded() && !loop_bypass_) {
+                tp_think_state = strata::kernels::loop_think_state_after(
+                    tokens + off, sub_n, la_tp.think_start_id, la_tp.think_end_id, tp_think_state);
+            }
             // Wave 1B: freeze deterministic TP2+CPU partition parameters and reset single-rank PLE handshake before launching Rank 1
             {
                 const int req_cold_pct = tp2_cold_pct0();

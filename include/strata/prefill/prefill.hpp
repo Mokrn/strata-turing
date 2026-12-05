@@ -236,6 +236,11 @@ public:
     /// TP=2 + EP=2: coordinate all-reduce and exclusive expert ownership with `peer_pf` via `tp`.
     void set_tp(core::TpComm* tp, int rank, const int32_t* peer_res, Prefill* peer_pf = nullptr);
 
+    /// Per-request Looped adapter configuration (propagates to `tp_peer_` and `next_`):
+    /// `passes == 1` switches to stock 48-layer single-pass prefill; `passes >= 2` runs the loaded looped schedule
+    /// with per-token LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
@@ -382,6 +387,11 @@ private:
     int tp_rank_ = 0;
     const int32_t* tp_peer_res_ = nullptr;
     Prefill* tp_peer_ = nullptr;
+    bool loop_req_set_ = false;
+    bool loop_bypass_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     int64_t kva_floor_ = 0;             ///< kva_floor()

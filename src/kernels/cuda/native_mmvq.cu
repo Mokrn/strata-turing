@@ -3753,22 +3753,51 @@ static bool dense_i8_tc_ext_enabled(int tc_mode) {
     return env != 0;
 }
 
-void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                 int n_in, int n_out, int ncols, void* stream) {
+static int dense_i8_tc_shape_gate_mode() {
+    // 0 (default): preserve v1.8.0 behavior (n_out >= 1024) until live A/B verified.
+    // 1: PR #8159 gate: n_out >= 4096 || (n_out >= 2048 && n_in <= 1024).
+    // 68: 68-SM RTX 3080 wave-aligned gate: keeps 1-wave 64-CTA n_out==1024 and wide >=4096 on TC,
+    //     while routing 2.35-wave 2560x2048/3072 back to interleaved MMVQ.
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_SHAPE_GATE");
+        if (e == nullptr || e[0] == '\0') return 0;
+        const int v = std::atoi(e);
+        return (v == 1 || v == 68) ? v : 0;
+    }();
+    return mode;
+}
+
+// When n_in < 0 (caller only knows n_out, e.g. native_mmvq_il_supported), conservatively evaluate the
+// n_in-independent condition so n_out >= 2048 && n_in > 1024 stays on interleaved MMVQ while n_out >= 4096
+// (and n_out == 1024 in mode 68) skips q8_1_interleave straight into dense_i8_tc_mmvq.
+static bool dense_i8_tc_shape_ok(int n_in, int n_out) noexcept {
+    const int mode = dense_i8_tc_shape_gate_mode();
+    if (mode == 0) return n_out >= 1024;
+    const bool short_k = (n_in > 0 && n_in <= 1024);
+    if (mode == 68) return n_out >= 4096 || n_out == 1024 || (n_out >= 2048 && short_k);
+    return n_out >= 4096 || (n_out >= 2048 && short_k);
+}
+
+static bool dense_i8_tc_dispatch_match(int ggml_type, const void* weights, int n_in, int n_out, int ncols) {
+    if (ncols > 16 || !dense_i8_tc_shape_ok(n_in, n_out) || !dense_i8_tc_decode_enabled()) return false;
     const int tc_mode = dense_i8_tc_env_mode();
-    const bool tc_packed = (ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
-                           (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0) ||
-                           (ggml_type == 2 && !q4_packed_registry().empty() && q4_packed_registry().count(weights) != 0);
-    const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
-                           ncols >= 5 && ncols <= 16 && n_out >= 1024 && (n_in % 256 == 0) &&
-                           (((uintptr_t) weights & 15u) == 0u) && dense_i8_tc_decode_enabled();
+    const bool tc_packed = (weights != nullptr) &&
+                           ((ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
+                            (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0) ||
+                            (ggml_type == 2 && !q4_packed_registry().empty() && q4_packed_registry().count(weights) != 0));
+    const bool aligned_k = (n_in < 0) || ((n_in % 256 == 0) && (((std::uintptr_t) weights & 15u) == 0u));
+    const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) && ncols >= 5 && aligned_k;
     const bool tc_ext = dense_i8_tc_ext_enabled(tc_mode) && !tc_packed &&
                         (ggml_type == 2 || ggml_type == 14 || ggml_type == 21 || ggml_type == 23) &&
-                        ncols >= 5 && ncols <= 16 && n_out >= 1024 && (n_in % 256 == 0) &&
-                        (((uintptr_t) weights & 15u) == 0u) && dense_i8_tc_decode_enabled();
-    const bool tc_opt = (tc_mode == 1) && !tc_packed && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
-                        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
-    if (tc_auto_k || tc_ext || tc_opt) {
+                        ncols >= 5 && aligned_k;
+    const bool tc_opt = (tc_mode == 1) && !tc_packed && ncols >= dense_i8_tc_min_t() &&
+                        dense_i8_tc_type_ok(ggml_type);
+    return tc_auto_k || tc_ext || tc_opt;
+}
+
+void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                 int n_in, int n_out, int ncols, void* stream) {
+    if (dense_i8_tc_dispatch_match(ggml_type, weights, n_in, n_out, ncols)) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
@@ -4216,15 +4245,7 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
-    const int tc_mode = dense_i8_tc_env_mode();
-    const bool tc_auto_k = (tc_mode != 0) && (ggml_type == 12 || ggml_type == 13) &&
-                           ncols >= 5 && n_out >= 1024 && dense_i8_tc_decode_enabled();
-    const bool tc_ext = dense_i8_tc_ext_enabled(tc_mode) &&
-                        (ggml_type == 2 || ggml_type == 14 || ggml_type == 21 || ggml_type == 23) &&
-                        ncols >= 5 && n_out >= 1024 && dense_i8_tc_decode_enabled();
-    const bool tc_opt = (tc_mode == 1) && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
-                        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled();
-    if ((tc_auto_k || tc_ext || tc_opt) && g_tune_rows == 0) {
+    if (g_tune_rows == 0 && dense_i8_tc_dispatch_match(ggml_type, nullptr, -1, n_out, ncols)) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
@@ -4233,7 +4254,8 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+    if (!native_mmvq_il_supported(ggml_type, ncols, n_out) ||
+        (g_tune_rows == 0 && dense_i8_tc_dispatch_match(ggml_type, weights, n_in, n_out, ncols))) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }

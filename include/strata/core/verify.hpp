@@ -282,6 +282,16 @@ public:
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
+    /// Per-request Looped adapter configuration (propagates to `tp_peer_` and `next_`):
+    /// `passes == 1` switches to a lazily-captured stock 48-layer CUDA graph bank (bypassing extra passes, LoRAs,
+    /// workspace/mixer, and LoopCD); `passes >= 2` runs the loaded looped graphs with live per-token LoopCD-Hidden
+    /// (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+
+    /// Update the committed `<think>`-span tracking state on this stage, its TP peer, and any successors without changing `passes`.
+    void set_loop_cd_in_thinking(bool in_thinking);
+    bool loop_cd_in_thinking() const { return loop_cd_in_thinking_; }
+
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
     bool commit_tree(int n_keep, const int32_t* win_rows, std::string& err);
@@ -702,6 +712,25 @@ private:
     int tp_rank_ = 0;
     bool tp_head_owner_ = true;
     Verifier* tp_peer_ = nullptr;
+    // Per-request loop_passes == 1 stock single-pass bypass graph bank (lazily captured on first T=1 request)
+    struct BypassGraphs {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+    };
+    BypassGraphs bypass_graphs_;
+    cudaGraphExec_t bypass_commit_exec_ = nullptr;
+    cudaGraphExec_t bypass_commit_gdn_exec_ = nullptr;
+    bool bypass_loaded_ = false;
+    void select_loop_bypass(bool bypass);
+    // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
+    bool loop_req_set_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
+    float* h_cd_omega_ = nullptr;
+    float* m_cd_omega_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0, int fork = 0, int parent = 0, bool multi_sib = false);
     bool staged_ = false;
@@ -866,6 +895,7 @@ private:
     float *ple_ = nullptr, *emb_ = nullptr, *emb_raw_d_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
+    float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
     void stage_emb_raw(int T, const int32_t* tokens);
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

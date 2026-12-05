@@ -769,16 +769,23 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (commit_gdn_cs_) cudaStreamSynchronize(commit_gdn_cs_);
+    if (bypass_loaded_) select_loop_bypass(false);
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (auto* tab : {&bypass_graphs_.exec, &bypass_graphs_.exec_nr})
+        for (auto& row : *tab)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
     for (auto& kv : exec_tree_)
         if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
     if (commit_gdn_exec_) cudaGraphExecDestroy(commit_gdn_exec_);
+    if (bypass_commit_gdn_exec_) cudaGraphExecDestroy(bypass_commit_gdn_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -839,7 +846,7 @@ Verifier::~Verifier() {
                      h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_ple_flag_,
                      shared_inputs_ ? nullptr : h_emb_raw_, h_nf_, herr_h_, hdrop_h_, h_bal_,
-                     h_head_arg_, h_head_flag_, shared_ple_ ? nullptr : h_igs_, h_tree_cfg_};
+                     h_head_arg_, h_head_flag_, shared_ple_ ? nullptr : h_igs_, h_tree_cfg_, h_cd_omega_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1138,6 +1145,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_ple_flag_, (void**) &m_ple_flag_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, tp_ != nullptr);
+    if (ok && strata::kernels::loop_adapter().loaded()) {
+        const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
+        ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
+        if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
+    }
     if (ok && lb_ == 0 && verify_emb_stage_env()) {
         if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->host() != nullptr && ne->row_bytes() > 0) {
             emb_row_bytes_ = ne->row_bytes();
@@ -1260,6 +1272,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             R_m0_ = b.take<float>(T * HC * N);
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
+            cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
         }
         emb_raw_d_ = emb_raw_cap_ > 0 ? b.take<float>(emb_raw_cap_ / 4 + 4) : nullptr;
         ident_emb_ = emb_raw_cap_ > 0 ? b.take<int32_t>(T + 4) : nullptr;
@@ -1707,6 +1720,54 @@ float* Verifier::ensure_full_logits_dev(int T) {
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
+void Verifier::select_loop_bypass(bool bypass) {
+    if (bypass == bypass_loaded_) return;
+    BypassGraphs tmp;
+    std::memcpy(tmp.exec, exec_, sizeof exec_);
+    std::memcpy(tmp.exec_nr, exec_nr_, sizeof exec_nr_);
+    std::memcpy(tmp.launched, launched_, sizeof launched_);
+    std::memcpy(tmp.launched_nr, launched_nr_, sizeof launched_nr_);
+    std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
+    std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
+    std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
+    std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+    bypass_graphs_ = tmp;
+    std::swap(commit_exec_, bypass_commit_exec_);
+    std::swap(commit_gdn_exec_, bypass_commit_gdn_exec_);
+    bypass_loaded_ = bypass;
+}
+
+bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
+    const auto& la = strata::kernels::loop_adapter();
+    const bool want_bypass = la.loaded() && passes == 1;
+    if (want_bypass != bypass_loaded_) {
+        if (!wait_commit(err)) return false;
+        if (commit_gdn_pending_) {
+            const OnDevice on_device(device_);
+            commit_gdn_pending_ = false;
+            const cudaError_t ge = cudaEventSynchronize(commit_gdn_done_);
+            if (ge != cudaSuccess) {
+                err = std::string("verify: commit_gdn: ") + cudaGetErrorString(ge);
+                return false;
+            }
+        }
+        select_loop_bypass(want_bypass);
+    }
+    loop_req_set_ = true;
+    loop_cd_omega_ = cd_omega;
+    loop_cd_thinking_ = cd_thinking;
+    loop_cd_in_thinking_ = in_thinking;
+    if (tp_peer_ != nullptr && !tp_peer_->set_loop_request(passes, cd_omega, cd_thinking, in_thinking, err))
+        return false;
+    return next_ == nullptr || next_->set_loop_request(passes, cd_omega, cd_thinking, in_thinking, err);
+}
+
+void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
+    loop_cd_in_thinking_ = in_thinking;
+    if (tp_peer_ != nullptr) tp_peer_->set_loop_cd_in_thinking(in_thinking);
+    if (next_ != nullptr) next_->set_loop_cd_in_thinking(in_thinking);
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -1745,7 +1806,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* v = std::getenv("STRATA_LOOP_SIDE_MIXER");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    const int side_mixer_mode = (loop_adapter().loaded() && !loop_side_mixer_env) ? 0 : g_side_mixer();
+    const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
+    const int side_mixer_mode = (loop_on && !loop_side_mixer_env) ? 0 : g_side_mixer();
     const bool side_mixer = side_mixer_mode >= 1;
     const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
@@ -1825,6 +1887,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
+        copy_from_mapped(cd_omega_, m_cd_omega_, ((int64_t) T + 3) & ~3ll, cs);
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (br) {
@@ -1878,9 +1942,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
 
-    // execution schedule (0..n_layers-1 when loop adapter is off; expands core passes when on)
-    const auto loop_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
-    const bool loop_on = loop_adapter().loaded();
+    // execution schedule (0..n_layers-1 when loop adapter is off or bypassed; expands core passes when on)
+    const auto loop_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -3370,7 +3433,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int64_t next_l = next_exists ? loop_plan[sidx + 1].layer : le_;
                 const bool is_tap_here = tap_on_ && (!batch_rec_ || tap_batch_) &&
                                          l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                                         loop_tap_pass(stp, loop_adapter());
+                                         loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
                 const bool can_fuse_ffn = tp_ar_gr_norm_env && !prof_on_ && !gr_v3_env && !hc_persist_env &&
                                           n >= 1 && n <= strata::kernels::kFusedGrMaxT && N == 2560 && HC == 4 &&
                                           next_exists && !(loop_on && stp.materialize_after) &&
@@ -3389,11 +3452,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 24, grp);
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
-        // after it, as the prompt path does
-        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
-                             loop_adapter().cd_omega != 0.0f;
+        // after it, as the prompt path does. Always captured when loop_on so per-token thinking gating and per-request
+        // loop_cd_omega changes work without recapturing CUDA graphs (omega == 0.0f is an immediate bit-exact no-op).
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
         const bool tap_here = tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                              loop_tap_pass(stp, loop_adapter());
+                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
         auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
             const int64_t nt = (int64_t) tap_layers_.size();
 #if defined(STRATA_HAVE_DFLASH2)
@@ -3415,11 +3478,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 cudaMemcpyDeviceToDevice, cs);
             }
             if (stp.save_mprev_after) {
-                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                if (pass == 0) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
                 }
-                if (cd_here) loop_cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
+                if (cd_here)
+                    loop_cd_hidden_per_tok(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), cd_omega_ + tb, n, cs);
                 cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs);
             }
@@ -3747,13 +3811,14 @@ void Verifier::refresh_ar() {
     }
 }
 
-static uint32_t tree_exec_key(int T, int /*fork*/, int /*parent*/, int sel_long, bool ar_off) {
-    // Dynamic tree_cfg[4] in device memory -> ONE reusable tree CUDA Graph per (T, sel_long, ar_off)!
-    return ((uint32_t) T) | ((uint32_t) (sel_long ? 1u : 0u) << 14) | ((uint32_t) (ar_off ? 1u : 0u) << 15);
+static uint32_t tree_exec_key(int T, int /*fork*/, int /*parent*/, int sel_long, bool ar_off, bool bypass) {
+    // Dynamic tree_cfg[4] in device memory -> ONE reusable tree CUDA Graph per (T, sel_long, ar_off, bypass)!
+    return ((uint32_t) T) | ((uint32_t) (sel_long ? 1u : 0u) << 14) | ((uint32_t) (ar_off ? 1u : 0u) << 15) |
+           ((uint32_t) (bypass ? 1u : 0u) << 16);
 }
 
 cudaGraphExec_t Verifier::lookup_tree_exec(int T, int fork, int parent) const {
-    const uint32_t key = tree_exec_key(T, fork, parent, sel_long_, ar_off_);
+    const uint32_t key = tree_exec_key(T, fork, parent, sel_long_, ar_off_, bypass_loaded_);
     const auto it = exec_tree_.find(key);
     return it == exec_tree_.end() ? nullptr : it->second.exec;
 }
@@ -3778,7 +3843,7 @@ bool Verifier::capture(int T, std::string& err) {
 }
 
 bool Verifier::capture_tree(int T, int fork, int parent, std::string& err) {
-    const uint32_t key = tree_exec_key(T, fork, parent, sel_long_, ar_off_);
+    const uint32_t key = tree_exec_key(T, fork, parent, sel_long_, ar_off_, bypass_loaded_);
     if (exec_tree_.find(key) != exec_tree_.end()) return true;
     static const size_t kTreeCap = [] {
         const char* v = std::getenv("STRATA_TREE_GRAPH_CAP");
@@ -4012,9 +4077,10 @@ bool Verifier::capture_commit(std::string& err) {
             if (next_ == nullptr && R_ != nullptr)
                 copy_tree_R_rows(R_, (int64_t) g.hc * g.n_embd, commit_, commit_ + 2 + MT, cs_);
             {
+                const bool commit_loop_on_kv = loop_adapter().loaded() && !bypass_loaded_;
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-                const int64_t n_qsa_stage = (le_ / I - lb_ / I) + loop_extra_qsa_slots(lb_, le_, I);
-                const int64_t n_slots = n_qsa_stage > 0 ? ss.qsa_alloc : 0;
+                const int64_t n_qsa_stage = (le_ / I - lb_ / I) + (commit_loop_on_kv ? loop_extra_qsa_slots(lb_, le_, I) : 0);
+                const int64_t n_slots = commit_loop_on_kv ? (n_qsa_stage > 0 ? ss.qsa_alloc : 0) : std::min<int64_t>(n_qsa_stage, ss.qsa_alloc);
                 bool kv_ok = n_slots > 0;
                 for (int64_t j = 0; kv_ok && j < n_slots; ++j) {
                     const QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
@@ -4079,6 +4145,7 @@ bool Verifier::capture_commit(std::string& err) {
 #else
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
+        const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
         bool gdn_batched = false;
         if (commit_batch) {
             int64_t n_gdn = 0;
@@ -4088,7 +4155,7 @@ bool Verifier::capture_commit(std::string& err) {
                     ++n_gdn;
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
-            const int64_t n_gdn_commit = loop_adapter().loaded() ? ss.gdn_alloc : n_gdn;
+            const int64_t n_gdn_commit = commit_loop_on ? ss.gdn_alloc : n_gdn;
             if (!norms_ok) ok = false;
             else if (n_gdn_commit > 0)
                 gdn_batched = gdn_commit_layers(
@@ -4100,7 +4167,7 @@ bool Verifier::capture_commit(std::string& err) {
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
-        if (commit_batch && !loop_adapter().loaded() && ok && !g_no_batch_kv) {
+        if (commit_batch && !commit_loop_on && ok && !g_no_batch_kv) {
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
@@ -4136,7 +4203,7 @@ bool Verifier::capture_commit(std::string& err) {
                 qsa_batched = true;
             }
         }
-        const auto commit_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        const auto commit_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
@@ -4249,6 +4316,29 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0, int fork
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
         }
         stage_emb_raw(T, tokens);
+    }
+    if (h_cd_omega_ != nullptr) {
+        const auto& la = strata::kernels::loop_adapter();
+        const float om = (la.loaded() && !bypass_loaded_) ? (loop_req_set_ ? loop_cd_omega_ : la.cd_omega) : 0.0f;
+        const bool th = loop_req_set_ ? loop_cd_thinking_ : la.cd_thinking;
+        if (fork > 0 && fork < T) {
+            strata::kernels::loop_cd_fill_omega(tokens, fork, om, th, la.think_start_id, la.think_end_id,
+                                                loop_cd_in_thinking_, h_cd_omega_);
+            const bool parent_th = strata::kernels::loop_think_state_after(
+                tokens, parent + 1, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
+            if (multi_sib) {
+                for (int t = fork; t < T; ++t) {
+                    strata::kernels::loop_cd_fill_omega(tokens + t, 1, om, th, la.think_start_id, la.think_end_id,
+                                                        parent_th, h_cd_omega_ + t);
+                }
+            } else {
+                strata::kernels::loop_cd_fill_omega(tokens + fork, T - fork, om, th, la.think_start_id, la.think_end_id,
+                                                    parent_th, h_cd_omega_ + fork);
+            }
+        } else {
+            strata::kernels::loop_cd_fill_omega(tokens, T, om, th, la.think_start_id, la.think_end_id,
+                                                loop_cd_in_thinking_, h_cd_omega_);
+        }
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -4566,7 +4656,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     }
     auto get_exec = [&](Verifier* v) -> cudaGraphExec_t {
         if (fork > 0) {
-            const uint32_t k = tree_exec_key(T, fork, parent, v->sel_long_, v->ar_off_);
+            const uint32_t k = tree_exec_key(T, fork, parent, v->sel_long_, v->ar_off_, v->bypass_loaded_);
             auto it = v->exec_tree_.find(k);
             if (it == v->exec_tree_.end()) return nullptr;
             it->second.last_use = ++v->tree_use_tick_;
@@ -4834,7 +4924,7 @@ bool Verifier::run_common(int T, int fork, int parent, const int32_t* tokens, in
     volatile uint32_t* const flag = h_flag_;
     const int G = fork > 0 ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const auto run_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const auto run_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
     const int64_t steps = (int64_t) run_plan.size() * G;
     bool ple_early_done = false;
     if (!ar_on() && !test_stall && h_ple_flag_ != nullptr && ple_overlap_env()) {
@@ -5560,6 +5650,18 @@ bool Verifier::commit_common(int n_keep, const int32_t* win_rows, std::string& e
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[win_rows != nullptr ? win_rows[t] : t];
         }
+    if (h_cd_omega_ != nullptr) {
+        const auto& la = strata::kernels::loop_adapter();
+        if (win_rows != nullptr) {
+            int32_t kept[strata::kernels::kVerifyLongT];
+            for (int t = 0; t < n_keep; ++t) kept[t] = last_tokens_[win_rows[t]];
+            loop_cd_in_thinking_ = strata::kernels::loop_think_state_after(
+                kept, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
+        } else {
+            loop_cd_in_thinking_ = strata::kernels::loop_think_state_after(
+                last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
+        }
+    }
     ms_commit += ms_since(t0);
     if (tp_peer_ != nullptr && !tp_peer_->commit_common(n_keep, win_rows, err)) return false;
     return next_ == nullptr || next_->commit_common(n_keep, win_rows, err);
@@ -7288,6 +7390,11 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (h_cd_omega_ != nullptr) {
+        const auto& la = strata::kernels::loop_adapter();
+        loop_cd_in_thinking_ = strata::kernels::loop_think_state_after(
+            last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
+    }
     ms_commit += ms_since(t0);
     return true;
 }
