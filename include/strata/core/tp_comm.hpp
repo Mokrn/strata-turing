@@ -71,6 +71,8 @@ public:
     size_t max_floats() const { return max_floats_; }
     size_t slot_floats() const { return slot_floats_; }
     int64_t p2p_pipe_elems() const { return p2p_pipe_elems_; }
+    size_t bar1_mib(int rank) const { return (rank >= 0 && rank < 2) ? bar1_mib_[rank] : 0; }
+    size_t vmm_pipe_mib() const { return vmm_pipe_mib_; }
     int dev(int r) const { return (r >= 0 && r < 2) ? dev_[r] : 0; }
     bool p2p() const { return p2p_; }
     bool p2p_vmm() const { return p2p_vmm_; }
@@ -119,6 +121,8 @@ private:
     void* vmm_base_[2] = {nullptr, nullptr};
     uint64_t vmm_handle_[2] = {0, 0};
     size_t vmm_bytes_[2] = {0, 0};
+    size_t bar1_mib_[2] = {0, 0};
+    size_t vmm_pipe_mib_ = 0;
     bool p2p_vmm_ = false;
 
     void* d_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};

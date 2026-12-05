@@ -1281,6 +1281,40 @@ static void vmm_free_peer_slab(void*& ptr, uint64_t& handle, size_t& bytes) {
 }
 #endif
 
+static size_t detect_gpu_bar1_mib(int dev) {
+#if defined(__linux__)
+    char bdf[64] = {};
+    if (cudaDeviceGetPCIBusId(bdf, (int) sizeof(bdf), dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    for (char* p = bdf; *p != '\0'; ++p) {
+        if (*p >= 'A' && *p <= 'F') *p = (char) (*p - 'A' + 'a');
+    }
+    char path[160] = {};
+    const int n = std::snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource", bdf);
+    if (n <= 0 || (size_t) n >= sizeof(path)) return 0;
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) return 0;
+    char line[256] = {};
+    size_t mib = 0;
+    // PCI sysfs resource: line 0 = BAR0 (MMIO), line 1 = BAR1 (framebuffer aperture).
+    if (std::fgets(line, (int) sizeof(line), f) != nullptr &&
+        std::fgets(line, (int) sizeof(line), f) != nullptr) {
+        unsigned long long start = 0, end = 0, flags = 0;
+        if (std::sscanf(line, "%llx %llx %llx", &start, &end, &flags) >= 2 && end > start) {
+            const unsigned long long span = end - start;
+            if (span < ~0ull) mib = (size_t) ((span + 1ull) >> 20);
+        }
+    }
+    std::fclose(f);
+    return mib;
+#else
+    (void) dev;
+    return 0;
+#endif
+}
+
 }  // namespace
 
 TpComm::~TpComm() {
@@ -1473,6 +1507,10 @@ void TpComm::release() {
     p2p_dec_ = false;
     max_floats_ = 0;
     slot_floats_ = 0;
+    p2p_pipe_elems_ = kP2pPipeElems;
+    bar1_mib_[0] = 0;
+    bar1_mib_[1] = 0;
+    vmm_pipe_mib_ = 0;
 }
 
 bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
@@ -1481,6 +1519,8 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
     dev_[1] = dev1;
     slot_floats_ = (max_floats + 63u) & ~size_t(63u);
     max_floats_ = slot_floats_ * kRingSlots;
+    bar1_mib_[0] = detect_gpu_bar1_mib(dev_[0]);
+    bar1_mib_[1] = detect_gpu_bar1_mib(dev_[1]);
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     {
@@ -1492,27 +1532,53 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
             cudaDeviceCanAccessPeer(&can10, dev_[1], dev_[0]);
         }
         if (want && can01 != 0 && can10 != 0) {
+            // STRATA_TP_BIG_BAR1: default auto (keeps 22 MiB slab so 256 MiB BAR1 hosts are untouched);
+            // =1 enables 64 MiB default VMM pipe when both GPUs expose >= 16384 MiB BAR1 (32 GiB ReBAR);
+            // =2 forces 64 MiB default regardless of sysfs detection (overridden by STRATA_TP_VMM_PIPE_MB).
+            const size_t min_bar1_mib = bar1_mib_[0] < bar1_mib_[1] ? bar1_mib_[0] : bar1_mib_[1];
+            const char* bb_env = std::getenv("STRATA_TP_BIG_BAR1");
+            int big_bar1_mode = 0;
+            if (bb_env != nullptr && bb_env[0] != '\0' && std::strcmp(bb_env, "auto") != 0) {
+                big_bar1_mode = std::atoi(bb_env);
+            }
+            const bool use_big_bar1 = (big_bar1_mode >= 2) || (big_bar1_mode == 1 && min_bar1_mib >= 16384u);
             const char* pm_env = std::getenv("STRATA_TP_VMM_PIPE_MB");
-            int pipe_mb = (pm_env != nullptr && pm_env[0] != '\0') ? std::atoi(pm_env) : 22;
+            const bool pm_explicit = (pm_env != nullptr && pm_env[0] != '\0');
+            int pipe_mb = pm_explicit ? std::atoi(pm_env) : (use_big_bar1 ? 64 : 22);
+            const int max_pipe_mb = use_big_bar1 ? 256 : 96;
             if (pipe_mb < 16) pipe_mb = 16;
-            if (pipe_mb > 96) pipe_mb = 96;
+            if (pipe_mb > max_pipe_mb) pipe_mb = max_pipe_mb;
             p2p_pipe_elems_ = ((int64_t) pipe_mb << 20) / (int64_t) sizeof(uint16_t);
             const size_t dec_bytes = kRingSlots * kP2pDecSlotFloats * sizeof(float);
-            const size_t pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
-            const size_t slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10);
+            size_t pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
+            size_t slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10);
             bool alloc_ok = false;
 
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-            // Preferred path: CUDA Driver VMM selective peer BAR1 mapping (~84 MiB per GPU inside 256 MiB BAR1).
+            // Preferred path: CUDA Driver VMM selective peer BAR1 mapping (~48-132 MiB per GPU).
             // Never calls process-wide cudaDeviceEnablePeerAccess, so model weights/KV consume 0 bytes of BAR1
-            // (works natively on 256 MiB BAR1 dynamic-P2P cards as well as ReBAR / NVLink).
+            // (works natively on 256 MiB BAR1 dynamic-P2P cards as well as 32 GiB ReBAR / NVLink).
             const char* vmm_env = std::getenv("STRATA_TP_AR_P2P_VMM");
             const bool want_vmm = vmm_env == nullptr || std::atoi(vmm_env) != 0;
             if (want_vmm && CudaVmmApi::get().ok) {
                 cudaSetDevice(dev_[0]); (void) cudaFree(0);
                 cudaSetDevice(dev_[1]); (void) cudaFree(0);
-                if (vmm_alloc_peer_slab(dev_[0], dev_[1], slab_bytes, vmm_base_[0], vmm_handle_[0], vmm_bytes_[0]) &&
-                    vmm_alloc_peer_slab(dev_[1], dev_[0], slab_bytes, vmm_base_[1], vmm_handle_[1], vmm_bytes_[1])) {
+                bool vmm_ok =
+                    vmm_alloc_peer_slab(dev_[0], dev_[1], slab_bytes, vmm_base_[0], vmm_handle_[0], vmm_bytes_[0]) &&
+                    vmm_alloc_peer_slab(dev_[1], dev_[0], slab_bytes, vmm_base_[1], vmm_handle_[1], vmm_bytes_[1]);
+                if (!vmm_ok && !pm_explicit && pipe_mb > 22) {
+                    vmm_free_peer_slab(vmm_base_[0], vmm_handle_[0], vmm_bytes_[0]);
+                    vmm_free_peer_slab(vmm_base_[1], vmm_handle_[1], vmm_bytes_[1]);
+                    std::fprintf(stderr, "strata tp_comm: vmm_pipe=%dMiB slab failed; falling back to 22MiB\n", pipe_mb);
+                    pipe_mb = 22;
+                    p2p_pipe_elems_ = ((int64_t) pipe_mb << 20) / (int64_t) sizeof(uint16_t);
+                    pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
+                    slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10);
+                    vmm_ok =
+                        vmm_alloc_peer_slab(dev_[0], dev_[1], slab_bytes, vmm_base_[0], vmm_handle_[0], vmm_bytes_[0]) &&
+                        vmm_alloc_peer_slab(dev_[1], dev_[0], slab_bytes, vmm_base_[1], vmm_handle_[1], vmm_bytes_[1]);
+                }
+                if (vmm_ok) {
                     for (int r = 0; r < 2; ++r) {
                         uint8_t* base = reinterpret_cast<uint8_t*>(vmm_base_[r]);
                         d_dec_buf_[r] = reinterpret_cast<float*>(base);
@@ -1625,6 +1691,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
             }
             if (alloc_ok) {
                 p2p_ = true;
+                vmm_pipe_mib_ = (size_t) pipe_mb;
                 const char* pdec = std::getenv("STRATA_TP_AR_P2P_DECODE");
                 p2p_dec_ = (pdec == nullptr || std::atoi(pdec) != 0);
                 for (int r = 0; r < 2; ++r) {
@@ -1637,6 +1704,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                     }
                 }
             } else {
+                vmm_pipe_mib_ = 0;
                 (void) cudaGetLastError();
                 if (p2p_vmm_) {
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -1662,11 +1730,21 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                     }
                 }
             }
-            std::fprintf(stderr, "strata tp_comm: NVLink/P2P %s (%s, decode=%s, CUDA%d <-> CUDA%d)\n",
-                         p2p_ ? "enabled" : "off (host route)",
-                         p2p_ ? (p2p_vmm_ ? "vmm-push" : "legacy-push") : "host",
-                         p2p_dec_ ? "p2p" : "host",
-                         dev_[0], dev_[1]);
+            if (bar1_mib_[0] == bar1_mib_[1]) {
+                std::fprintf(stderr, "strata tp_comm: NVLink/P2P %s (%s, decode=%s, bar1=%zuMiB, vmm_pipe=%zuMiB, CUDA%d <-> CUDA%d)\n",
+                             p2p_ ? "enabled" : "off (host route)",
+                             p2p_ ? (p2p_vmm_ ? "vmm-push" : "legacy-push") : "host",
+                             p2p_dec_ ? "p2p" : "host",
+                             bar1_mib_[0], vmm_pipe_mib_,
+                             dev_[0], dev_[1]);
+            } else {
+                std::fprintf(stderr, "strata tp_comm: NVLink/P2P %s (%s, decode=%s, bar1=%zu/%zuMiB, vmm_pipe=%zuMiB, CUDA%d <-> CUDA%d)\n",
+                             p2p_ ? "enabled" : "off (host route)",
+                             p2p_ ? (p2p_vmm_ ? "vmm-push" : "legacy-push") : "host",
+                             p2p_dec_ ? "p2p" : "host",
+                             bar1_mib_[0], bar1_mib_[1], vmm_pipe_mib_,
+                             dev_[0], dev_[1]);
+            }
         }
         cudaSetDevice(prev_dev);
     }

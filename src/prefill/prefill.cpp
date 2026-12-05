@@ -1039,8 +1039,8 @@ inline bool hc_pad() { return pf_hcdown() || hcd_exact(); }
 // STRATA_QSA_FUSE_NR (default on, =0 runs rms_rows + rope [+ split_q] as separate kernels): the QSA layer's K, query and
 // indexer-query norm + rotary in one pass each (strata::prefill::rms_rope_rows; the same bits as the chain it replaces).
 // STRATA_QSA_FUSE_GATE (default on, =0 keeps the separate gate_attn pass): the attention output gate sigmoid(gate) * O in the
-// epilogue of the matrix-core prompt attention (qsa_prompt_attn_batch_gated; the same bits as gate_attn).  Only where that
-// kernel runs and the output is not rotated back (kv_rot / hybrid K8V4 rotate it before the gate).
+// epilogue of the matrix-core / IMMA v3 prompt attention (qsa_prompt_attn_batch_gated; bit-exact with gate_attn).  Only where
+// that kernel runs and the output is not rotated back (kv_rot / hybrid K8V4 rotate it before the gate).
 inline bool qsa_fuse_gate() {
     static const bool v = [] { const char* e = std::getenv("STRATA_QSA_FUSE_GATE"); return !(e != nullptr && e[0] == '0'); }();
     return v;
@@ -5646,7 +5646,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? (int64_t) g.ssm_value_dim + ZV_PAD : 0;
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : (int64_t) g.ssm_value_dim, T, m.cs);
+                                                                                    m.attn_h, ld_a > 0 ? ld_a : g_qw, T, m.cs);
                     {
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
