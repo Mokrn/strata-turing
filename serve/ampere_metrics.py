@@ -33,6 +33,7 @@ _RE_KV = re.compile(
 )
 _RE_SUFFIX = re.compile(
     r"strata serve: suffix drafts: (\d+) windows, (\d+) of (\d+) drafts accepted"
+    r"(?:\s*\(df2 deferred (\d+) rounds, fallback (\d+)\))?"
 )
 _RE_CHAIN = re.compile(
     r"strata serve: lookup chain: (\d+) of (\d+) windows, (\d+) of (\d+) chained drafts accepted"
@@ -50,6 +51,55 @@ _RE_ROLLING = re.compile(
 )
 _RE_LOOKUP_MAX = re.compile(
     r"strata serve: --lookup-max-t (\d+): MTP windows up to (\d+) tokens, window sizes ([0-9,]+)"
+)
+# v2.0 feature log contracts
+_RE_LOOP_ADAPTER = re.compile(
+    r"strata generate: loop adapter loaded \((.+?)\)(?:\s+from\s|$)"
+)
+_RE_LOOP_T = re.compile(r"\bT=(\d+)\b")
+_RE_LOOP_CORE = re.compile(r"\bcore=(\[\d+,\d+\))")
+_RE_LOOP_CD_OMEGA = re.compile(r"\bcd_omega=(-?[\d.]+)")
+_RE_LOOP_CD_THINKING = re.compile(r"\bcd_thinking=([01])(?:\([^)]*\))?")
+_RE_LOOP_TP = re.compile(r"\btp=(\d+)\b")
+_RE_LOOP_W = re.compile(r"\bw=([A-Za-z0-9_]+)\b")
+_RE_LOOP_VRAM = re.compile(r"\bvram=([\d.]+)MiB\b")
+_RE_LOOP_DIRECT_T1 = re.compile(
+    r"(?:\[strata\]\s+loop_direct_t1\b|\bloop_direct_t1=1\b|--loop-direct-t1\b)"
+)
+_RE_LOOP_THINK_ONLY = re.compile(
+    r"(?:\bloop_think_only=1\b|--loop-think-only\b)"
+)
+_RE_LOOP_PROFILE_WEIGHT = re.compile(
+    r"strata generate: loop profile weight \(T=(\d+),\s*core\s+(\[\d+,\d+\))\):\s*"
+    r"top-\d+ core experts (\d+) -> (\d+)"
+)
+_RE_TP_COMM = re.compile(
+    r"strata tp_comm: NVLink/P2P (enabled|off(?:\s*\([^)]*\))?)\s*\(([^)]+)\)"
+)
+_RE_TP_BAR1 = re.compile(r"\bbar1=(\d+)(?:/(\d+))?MiB\b")
+_RE_TP_VMM_PIPE = re.compile(r"\bvmm_pipe=(\d+)MiB\b")
+_RE_PREWARM = re.compile(
+    r"strata serve: prefill pre-warm: (\d+) prompt tok -> (\d+) hot experts promoted"
+    r"(?:\s*\(GPU0 (\d+), GPU1 (\d+)\))?\s+in ([\d.]+) ms"
+)
+_RE_LEARNED_LOAD = re.compile(
+    r"strata generate: loaded learned expert profile\b"
+)
+_RE_PROFILE_SAVE = re.compile(
+    r"strata serve: expert profile saved to .+\(([^)]+)\)\s*$"
+)
+_RE_SPILL_READY = re.compile(
+    r"strata serve: conversation spill: ready \("
+    r"dir=([^,)]+),\s*budget=([\d.]+)\s*MiB,\s*entries=(\d+),\s*used=([\d.]+)\s*MiB"
+    r"\)"
+)
+_RE_SPILL_OUT = re.compile(
+    r"strata serve: conversation spill: spilled (\d+) tokens.*? in ([\d.]+) ms;\s*"
+    r"entries=(\d+)\s+used=([\d.]+)\s*MiB(?:\s+budget=([\d.]+)\s*MiB)?"
+)
+_RE_SPILL_RESTORE = re.compile(
+    r"strata serve: conversation spill: restored (\d+) tokens \(([^)]+)\) in ([\d.]+) ms;\s*"
+    r"entries=(\d+)\s+used=([\d.]+)\s*MiB(?:\s+budget=([\d.]+)\s*MiB)?"
 )
 
 
@@ -83,7 +133,21 @@ def _read_pcie_mrrs() -> list[dict[str, Any]]:
                 mrrs = _MRRS_REV.get((int(devctl, 16) >> 12) & 7, -1)
             except Exception:
                 pass
-            out_list.append({"bdf": bdf, "devctl": devctl, "mrrs_bytes": mrrs})
+            bar1_mib = 0
+            try:
+                res_path = f"/sys/bus/pci/devices/{bdf.lower()}/resource"
+                with open(res_path, "r", encoding="utf-8") as rf:
+                    lines = rf.readlines()
+                if len(lines) >= 2:
+                    parts = lines[1].split()
+                    if len(parts) >= 2:
+                        start = int(parts[0], 16)
+                        end = int(parts[1], 16)
+                        if end > start:
+                            bar1_mib = (end - start + 1) >> 20
+            except Exception:
+                pass
+            out_list.append({"bdf": bdf, "devctl": devctl, "mrrs_bytes": mrrs, "bar1_mib": bar1_mib})
     return out_list
 
 
@@ -138,6 +202,7 @@ def _read_gpus() -> list[dict[str, Any]]:
             "pcie_width": _int(parts[12]),
             "pcie_bdf": m.get("bdf", ""),
             "pcie_mrrs_bytes": m.get("mrrs_bytes", -1),
+            "bar1_mib": m.get("bar1_mib", 0),
         })
     return gpus
 
@@ -212,6 +277,58 @@ def _read_host() -> dict[str, Any]:
     }
 
 
+def _default_v2_features() -> dict[str, Any]:
+    return {
+        "loop": {
+            "loaded": False,
+            "passes": 1,
+            "core_range": "",
+            "cd_omega": 0.0,
+            "cd_thinking": False,
+            "vram_mib": 0.0,
+            "dtype": "",
+            "tp": 0,
+            "core_experts_before": 0,
+            "core_experts_after": 0,
+            "direct_t1": False,
+            "think_only": False,
+        },
+        "p2p": {
+            "enabled": False,
+            "mode": "",
+            "bar1_mib": 0,
+            "vmm_pipe_mib": 0,
+        },
+        "profile": {
+            "loaded_learned": False,
+            "last_saved_reason": "",
+            "saves_count": 0,
+            "prewarm_promoted": 0,
+            "prewarm_gpu0": 0,
+            "prewarm_gpu1": 0,
+            "prewarm_ms": 0.0,
+        },
+        "suffix_defer": {
+            "deferred_rounds": 0,
+            "fallback_rounds": 0,
+        },
+        "spill": {
+            "enabled": False,
+            "dir": "",
+            "entries": 0,
+            "used_mib": 0,
+            "budget_mib": 0,
+            "spills_count": 0,
+            "restores_count": 0,
+            "last_ms": 0.0,
+        },
+    }
+
+
+def _num_mib(raw: str) -> int | float:
+    return int(raw) if raw.isdigit() else round(float(raw), 1)
+
+
 def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
     res: dict[str, Any] = {
         "requests": [],
@@ -230,6 +347,7 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
             "lookup_max_t": 0,
             "window_sizes": "",
         },
+        "v2_features": _default_v2_features(),
         "summary": {
             "latest_decode_tps": 0.0,
             "avg_decode_tps": 0.0,
@@ -247,11 +365,15 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
     if not log_path or not os.path.isfile(log_path):
         return res
 
+    head_text = ""
     try:
         sz = os.path.getsize(log_path)
         read_bytes = min(sz, 320 * 1024)
         with open(log_path, "rb") as f:
             if sz > read_bytes:
+                head_bytes = min(64 * 1024, sz - read_bytes)
+                if head_bytes > 0:
+                    head_text = f.read(head_bytes).decode("utf-8", errors="ignore")
                 f.seek(sz - read_bytes)
                 f.readline()
             text = f.read().decode("utf-8", errors="ignore")
@@ -262,18 +384,136 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
     cur: dict[str, Any] | None = None
     conv = res["conv_cache"]
     feats = res["features"]
+    v2 = res["v2_features"]
+    v2_loop = v2["loop"]
+    v2_p2p = v2["p2p"]
+    v2_prof = v2["profile"]
+    v2_defer = v2["suffix_defer"]
+    v2_spill = v2["spill"]
+
+    def _parse_startup_line(ln: str) -> bool:
+        if "strata generate:" in ln:
+            m = _RE_LOOP_ADAPTER.search(ln)
+            if m:
+                inner = m.group(1)
+                v2_loop["loaded"] = True
+                mt = _RE_LOOP_T.search(inner)
+                v2_loop["passes"] = int(mt.group(1)) if mt else 2
+                mc = _RE_LOOP_CORE.search(inner)
+                v2_loop["core_range"] = mc.group(1) if mc else ""
+                mo = _RE_LOOP_CD_OMEGA.search(inner)
+                v2_loop["cd_omega"] = round(float(mo.group(1)), 3) if mo else 0.0
+                mct = _RE_LOOP_CD_THINKING.search(inner)
+                v2_loop["cd_thinking"] = bool(mct and mct.group(1) == "1")
+                mtp = _RE_LOOP_TP.search(inner)
+                v2_loop["tp"] = int(mtp.group(1)) if mtp else 1
+                mw = _RE_LOOP_W.search(inner)
+                v2_loop["dtype"] = mw.group(1) if mw else ""
+                mv = _RE_LOOP_VRAM.search(inner)
+                v2_loop["vram_mib"] = round(float(mv.group(1)), 1) if mv else 0.0
+                return True
+            m = _RE_LOOP_PROFILE_WEIGHT.search(ln)
+            if m:
+                if v2_loop["passes"] <= 1:
+                    v2_loop["passes"] = int(m.group(1))
+                if not v2_loop["core_range"]:
+                    v2_loop["core_range"] = m.group(2)
+                v2_loop["core_experts_before"] = int(m.group(3))
+                v2_loop["core_experts_after"] = int(m.group(4))
+                return True
+            if _RE_LEARNED_LOAD.search(ln):
+                v2_prof["loaded_learned"] = True
+                return True
+            return False
+
+        if "strata tp_comm:" in ln:
+            m = _RE_TP_COMM.search(ln)
+            if m:
+                v2_p2p["enabled"] = m.group(1).startswith("enabled")
+                inner = m.group(2)
+                v2_p2p["mode"] = inner.split(",")[0].strip()
+                mb = _RE_TP_BAR1.search(inner)
+                if mb:
+                    b0 = int(mb.group(1))
+                    b1 = int(mb.group(2)) if mb.group(2) else b0
+                    v2_p2p["bar1_mib"] = min(b0, b1)
+                else:
+                    v2_p2p["bar1_mib"] = 0
+                mv = _RE_TP_VMM_PIPE.search(inner)
+                v2_p2p["vmm_pipe_mib"] = int(mv.group(1)) if mv else 0
+                return True
+            return False
+
+        if "strata serve:" in ln:
+            m = _RE_ROLLING.search(ln)
+            if m:
+                feats["rolling_suffix_cap"] = int(m.group(1))
+                return True
+            m = _RE_LOOKUP_MAX.search(ln)
+            if m:
+                feats["lookup_max_t"] = int(m.group(1))
+                feats["window_sizes"] = m.group(3)
+                return True
+            m = _RE_SPILL_READY.search(ln)
+            if m:
+                v2_spill["enabled"] = True
+                v2_spill["dir"] = m.group(1).strip()
+                v2_spill["budget_mib"] = _num_mib(m.group(2))
+                v2_spill["entries"] = int(m.group(3))
+                v2_spill["used_mib"] = _num_mib(m.group(4))
+                return True
+
+        matched_flag = False
+        if "loop_direct_t1" in ln or "--loop-direct-t1" in ln:
+            if _RE_LOOP_DIRECT_T1.search(ln):
+                v2_loop["direct_t1"] = True
+                matched_flag = True
+        if "loop_think_only" in ln or "--loop-think-only" in ln:
+            if _RE_LOOP_THINK_ONLY.search(ln):
+                v2_loop["think_only"] = True
+                matched_flag = True
+        return matched_flag
+
+    if head_text:
+        for ln in head_text.splitlines():
+            _parse_startup_line(ln)
 
     for ln in text.splitlines():
+        if _parse_startup_line(ln):
+            continue
         if "strata serve:" not in ln:
             continue
-        m = _RE_ROLLING.search(ln)
+        m = _RE_PREWARM.search(ln)
         if m:
-            feats["rolling_suffix_cap"] = int(m.group(1))
+            v2_prof["prewarm_promoted"] = int(m.group(2))
+            v2_prof["prewarm_gpu0"] = int(m.group(3)) if m.group(3) is not None else 0
+            v2_prof["prewarm_gpu1"] = int(m.group(4)) if m.group(4) is not None else 0
+            v2_prof["prewarm_ms"] = round(float(m.group(5)), 1)
             continue
-        m = _RE_LOOKUP_MAX.search(ln)
+        m = _RE_PROFILE_SAVE.search(ln)
         if m:
-            feats["lookup_max_t"] = int(m.group(1))
-            feats["window_sizes"] = m.group(3)
+            v2_prof["last_saved_reason"] = m.group(1).strip()
+            v2_prof["saves_count"] += 1
+            continue
+        m = _RE_SPILL_OUT.search(ln)
+        if m:
+            v2_spill["enabled"] = True
+            v2_spill["last_ms"] = round(float(m.group(2)), 1)
+            v2_spill["entries"] = int(m.group(3))
+            v2_spill["used_mib"] = _num_mib(m.group(4))
+            if m.group(5) is not None:
+                v2_spill["budget_mib"] = _num_mib(m.group(5))
+            v2_spill["spills_count"] += 1
+            continue
+        m = _RE_SPILL_RESTORE.search(ln)
+        if m:
+            v2_spill["enabled"] = True
+            v2_spill["last_ms"] = round(float(m.group(3)), 1)
+            v2_spill["entries"] = int(m.group(4))
+            v2_spill["used_mib"] = _num_mib(m.group(5))
+            if m.group(6) is not None:
+                v2_spill["budget_mib"] = _num_mib(m.group(6))
+            v2_spill["restores_count"] += 1
             continue
         m = _RE_PARKED.search(ln)
         if m:
@@ -326,6 +566,16 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
             }
             reqs.append(cur)
             continue
+        m = _RE_SUFFIX.search(ln)
+        if m:
+            if cur is not None:
+                cur["suffix_windows"] = int(m.group(1))
+                cur["suffix_ok"] = int(m.group(2))
+                cur["suffix_drafts"] = int(m.group(3))
+            if m.group(4) is not None:
+                v2_defer["deferred_rounds"] += int(m.group(4))
+                v2_defer["fallback_rounds"] += int(m.group(5))
+            continue
         if cur is None:
             continue
         m = _RE_EXPERT.search(ln)
@@ -336,12 +586,6 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
         m = _RE_KV.search(ln)
         if m:
             cur["kv_hit_pct"] = round(float(m.group(1)), 2)
-            continue
-        m = _RE_SUFFIX.search(ln)
-        if m:
-            cur["suffix_windows"] = int(m.group(1))
-            cur["suffix_ok"] = int(m.group(2))
-            cur["suffix_drafts"] = int(m.group(3))
             continue
         m = _RE_CHAIN.search(ln)
         if m:
@@ -431,6 +675,47 @@ def collect_metrics(svc: Any, log_path: str | None = None) -> dict[str, Any]:
 
     log_data = _cached(f"log:{log_path}", 1.5, lambda: _parse_engine_log(log_path))
 
+    # Build a fresh v2_features snapshot overlaying live svc config & sysfs BAR1 fallback
+    raw_v2 = log_data.get("v2_features") or _default_v2_features()
+    v2_features: dict[str, Any] = {k: dict(v) for k, v in raw_v2.items()}
+    v2_loop = v2_features["loop"]
+    v2_p2p = v2_features["p2p"]
+    try:
+        if getattr(svc, "loop_direct_t1", False):
+            v2_loop["direct_t1"] = True
+        cfg = getattr(svc, "config", None) or getattr(svc, "cfg", None)
+        if isinstance(cfg, dict):
+            if cfg.get("loop_direct_t1") is True:
+                v2_loop["direct_t1"] = True
+            if cfg.get("loop_think_only") is True:
+                v2_loop["think_only"] = True
+            samp = cfg.get("sampling")
+            if isinstance(samp, dict) and samp.get("loop_think_only") is True:
+                v2_loop["think_only"] = True
+        sd = getattr(svc, "sampling_defaults", None)
+        if isinstance(sd, dict) and sd.get("loop_think_only") is True:
+            v2_loop["think_only"] = True
+        eng_info = getattr(getattr(svc, "engine", None), "info", None)
+        if isinstance(eng_info, dict):
+            if eng_info.get("loop_think_only") in (1, "1", True):
+                v2_loop["think_only"] = True
+            if not v2_loop["loaded"] and eng_info.get("loop_passes") is not None:
+                lp = int(eng_info["loop_passes"])
+                if lp >= 2:
+                    v2_loop["loaded"] = True
+                    v2_loop["passes"] = lp
+                    if eng_info.get("loop_cd_omega") is not None:
+                        v2_loop["cd_omega"] = round(float(eng_info["loop_cd_omega"]), 3)
+                    if eng_info.get("loop_cd_thinking") in (1, "1", True):
+                        v2_loop["cd_thinking"] = True
+    except Exception:
+        pass
+
+    if v2_p2p.get("bar1_mib", 0) <= 0 and gpus:
+        bar1_vals = [g["bar1_mib"] for g in gpus if g.get("bar1_mib", 0) > 0]
+        if bar1_vals:
+            v2_p2p["bar1_mib"] = min(bar1_vals)
+
     return {
         "ts": int(time.time()),
         "service": {
@@ -445,4 +730,5 @@ def collect_metrics(svc: Any, log_path: str | None = None) -> dict[str, Any]:
         "host": host,
         "health": health,
         "engine": log_data,
+        "v2_features": v2_features,
     }

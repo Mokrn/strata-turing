@@ -686,13 +686,16 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.used);
 }
 
-void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;     // "LOOPKEY1"
+constexpr uint64_t kStageImagesMagic = 0x5354414745533031ull; // "STAGES01"
+constexpr uint64_t kMaxStageImages = 16;
+
+void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr, int depth = 0) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
-    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
     if (sources) {
         o.u64(sources->size());
         for (const auto& k : *sources) {
@@ -708,6 +711,17 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
     }
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
+    if (!s.stage_images.empty() && depth == 0) {
+        o.u64(kStageImagesMagic);
+        o.u64(s.stage_images.size());
+        for (const auto& sub : s.stage_images) {
+            Out sub_sz;
+            put_payload(sub_sz, sub, nullptr, depth + 1);
+            if (sub_sz.overflow) { o.overflow = true; o.ok = false; return; }
+            o.u64(sub_sz.n);
+            put_payload(o, sub, nullptr, depth + 1);
+        }
+    }
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -765,7 +779,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
-bool get_payload(In& in, SavedConversation& s) {
+bool get_payload(In& in, SavedConversation& s, int depth = 0) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
     if (in.limits.geometry && *in.limits.geometry != s.geometry)
@@ -796,11 +810,41 @@ bool get_payload(In& in, SavedConversation& s) {
             !in.buffer(k.pooled, 4)) return false;
     }
     s.loop_key = 0;
-    if (in.left == 16) {
-        uint64_t magic = 0, lk = 0;
-        if (!in.u64(magic) || !in.u64(lk)) return false;
-        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
-        s.loop_key = lk;
+    s.stage_images.clear();
+    if (in.left >= 16) {
+        uint64_t magic = 0;
+        if (!in.u64(magic)) return false;
+        bool has_magic = true;
+        if (magic == kLoopKeyMagic) {
+            if (!in.u64(s.loop_key)) return false;
+            if (in.left >= 16) {
+                if (!in.u64(magic)) return false;
+            } else {
+                has_magic = false;
+            }
+        }
+        if (has_magic && magic == kStageImagesMagic) {
+            if (depth > 0) return in.fail("nested stage images are not allowed");
+            uint64_t count = 0;
+            if (!in.count(count, 8, kMaxStageImages)) return false;
+            if (count == 0) return in.fail("empty stage images section");
+            s.stage_images.resize((size_t) count);
+            for (auto& sub : s.stage_images) {
+                uint64_t sub_bytes = 0;
+                if (!in.u64(sub_bytes)) return false;
+                if (sub_bytes > in.left) return in.fail("stage image exceeds the payload");
+                const uint64_t parent_after = in.left - sub_bytes;
+                const size_t saved_kv_layer = in.kv_layer;
+                in.left = sub_bytes;
+                in.kv_layer = 0;
+                if (!get_payload(in, sub, depth + 1)) return false;
+                if (in.left != 0) return in.fail("stage image has " + std::to_string(in.left) + " unparsed bytes");
+                in.left = parent_after;
+                in.kv_layer = saved_kv_layer;
+            }
+        } else if (has_magic) {
+            return in.fail("invalid trailing payload bytes");
+        }
     }
     return true;
 }
@@ -1016,14 +1060,18 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
     for (uint64_t b : l.max_state_bytes) cp = sat_add(cp, sat_add(8, b));
     cp = sat_add(cp, 8);
-    uint64_t n = kHeader + kTrailer + 18 * 8 + 3 * 8;             // geometry, layer range, cvec
-    n = sat_add(n, cp);                                            // live
-    n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));    // checkpoints
-    n = sat_add(n, 8);
+    uint64_t one = 18 * 8 + 3 * 8;                                 // geometry, layer range, cvec
+    one = sat_add(one, cp);                                        // live
+    one = sat_add(one, sat_add(8, sat_mul(l.max_checkpoints, cp)));// checkpoints
+    one = sat_add(one, 8);
     for (uint64_t i = 0; i < l.max_kv_layers; ++i) {
-        n = sat_add(n, 7 * 8);
-        for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
+        one = sat_add(one, 7 * 8);
+        for (uint64_t b : l.max_kv_bytes[(size_t) i]) one = sat_add(one, sat_add(8, b));
     }
+    one = sat_add(one, 16);                                        // optional loop_key trailer
+    // optional stage_images trailer (TP=2 / multi-stage): magic (8) + count (8) + up to kMaxStageImages * (len (8) + one)
+    const uint64_t stages_max = sat_add(16, sat_mul(kMaxStageImages, sat_add(8, one)));
+    const uint64_t n = sat_add(sat_add(kHeader + kTrailer, one), stages_max);
     return std::min(n, l.max_file_bytes);
 }
 
@@ -1040,6 +1088,13 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     st = {};
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
+    if (image.stage_images.size() > kMaxStageImages) { error = "session file: too many stage images"; return false; }
+    for (const auto& sub : image.stage_images) {
+        if (has_stage_parts(sub) || !sub.stage_images.empty()) {
+            error = "session file: nested stage images cannot be saved";
+            return false;
+        }
+    }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
     put_payload(sizing, image, sources);

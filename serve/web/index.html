@@ -83,14 +83,48 @@
 
   /* Grids */
   .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+  .v2-section { margin-bottom: 16px; }
+  .v2-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 9px; padding: 0 2px; gap: 8px; flex-wrap: wrap;
+  }
+  .v2-title {
+    font-size: 12px; font-weight: 800; letter-spacing: 0.5px; text-transform: uppercase;
+    font-family: var(--mono); color: var(--muted); display: flex; align-items: center; gap: 8px;
+  }
+  .v2-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
   .gpu-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 16px; }
   .mid-grid { display: grid; grid-template-columns: 1.65fr 1fr; gap: 14px; margin-bottom: 16px; }
-  @media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } .mid-grid { grid-template-columns: 1fr; } }
-  @media (max-width: 720px) { .kpi-grid, .gpu-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 1120px) { .kpi-grid, .v2-grid { grid-template-columns: repeat(2, 1fr); } .mid-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 720px) { .kpi-grid, .v2-grid, .gpu-grid { grid-template-columns: 1fr; } }
 
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 16px 18px; backdrop-filter: blur(10px);
+  }
+  .v2-tile {
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .v2-tile .card-title { margin-bottom: 0; font-size: 11.5px; }
+  .v2-main {
+    font-size: 18px; font-weight: 800; letter-spacing: -0.2px; line-height: 1.25;
+    font-family: var(--mono);
+  }
+  .v2-badges { display: flex; flex-wrap: wrap; gap: 5px; min-height: 21px; align-items: center; }
+  .badge {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 700; font-family: var(--mono);
+    border: 1px solid var(--border); background: rgba(16, 26, 42, 0.85); color: var(--text);
+  }
+  .badge.green { color: var(--emerald); border-color: rgba(0,230,118,0.45); background: rgba(0,230,118,0.09); }
+  .badge.cyan { color: var(--cyan); border-color: rgba(0,212,255,0.45); background: rgba(0,212,255,0.09); }
+  .badge.gold { color: var(--gold); border-color: rgba(255,190,40,0.45); background: rgba(255,190,40,0.09); }
+  .badge.purple { color: var(--purple); border-color: rgba(168,120,255,0.45); background: rgba(168,120,255,0.09); }
+  .badge.coral { color: var(--coral); border-color: rgba(255,95,109,0.5); background: rgba(255,95,109,0.12); }
+  .badge.dim { color: var(--muted); border-color: rgba(56,78,108,0.38); background: rgba(15,22,35,0.6); }
+  .v2-sub {
+    font-size: 11.5px; color: var(--muted); font-family: var(--mono);
+    display: flex; flex-wrap: wrap; gap: 8px;
   }
   .card-title {
     display: flex; align-items: center; justify-content: space-between;
@@ -217,6 +251,43 @@
     </div>
   </div>
 
+  <!-- Row 1.5: v2.0 Engine Stack -->
+  <section class="v2-section">
+    <div class="v2-head">
+      <div class="v2-title">
+        <span class="pill cyan" style="padding:2px 9px;font-size:10.5px">v2.0</span>
+        <span data-i18n="v2_section">v2.0 引擎增强状态</span>
+      </div>
+      <span class="c-dim" style="font-family:var(--mono);font-size:11px;color:var(--dim)" data-i18n="v2_subtitle">Loop · ReBAR P2P · Pre-Warm · Defer/Spill</span>
+    </div>
+    <div class="v2-grid">
+      <div class="card v2-tile">
+        <div class="card-title"><span data-i18n="v2_loop_title">64L Loop / 动态 T1↔T2</span><span class="c-muted" id="v2-loop-tag">STOCK</span></div>
+        <div class="v2-main c-muted" id="v2-loop-main">Stock 48L (T=1)</div>
+        <div class="v2-badges" id="v2-loop-badges"></div>
+        <div class="v2-sub" id="v2-loop-sub">--</div>
+      </div>
+      <div class="card v2-tile">
+        <div class="card-title"><span data-i18n="v2_p2p_title">BAR1 ReBAR &amp; VMM P2P</span><span class="c-muted" id="v2-p2p-tag">--</span></div>
+        <div class="v2-main c-muted" id="v2-p2p-main">--</div>
+        <div class="v2-badges" id="v2-p2p-badges"></div>
+        <div class="v2-sub" id="v2-p2p-sub">--</div>
+      </div>
+      <div class="card v2-tile">
+        <div class="card-title"><span data-i18n="v2_prof_title">专家热力图 &amp; 预热</span><span class="c-muted" id="v2-prof-tag">--</span></div>
+        <div class="v2-main c-muted" id="v2-prof-main">--</div>
+        <div class="v2-badges" id="v2-prof-badges"></div>
+        <div class="v2-sub" id="v2-prof-sub">--</div>
+      </div>
+      <div class="card v2-tile">
+        <div class="card-title"><span data-i18n="v2_spill_title">DF2 延迟 &amp; NVMe 会话池</span><span class="c-muted" id="v2-spill-tag">--</span></div>
+        <div class="v2-main c-muted" id="v2-spill-main">--</div>
+        <div class="v2-badges" id="v2-spill-badges"></div>
+        <div class="v2-sub" id="v2-spill-sub">--</div>
+      </div>
+    </div>
+  </section>
+
   <!-- Row 2: GPUs -->
   <div class="gpu-grid" id="gpu-grid">
     <div class="card"><div class="c-muted">Loading GPU telemetry...</div></div>
@@ -315,6 +386,27 @@ const I18N = {
     cache: "缓存", recent_gen: "近期生成", temp: "温度", power: "功耗",
     sm_clk: "核心频率", mem_clk: "显存频率", vram: "显存占用", free: "剩余",
     healthy: "正常 · 0 Xid · 0 AER · 0 OOM",
+    v2_section: "v2.0 引擎增强状态",
+    v2_subtitle: "Loop · ReBAR P2P · 专家预热 · 延迟/溢出",
+    v2_loop_title: "64L Loop / 动态 T1↔T2",
+    v2_p2p_title: "BAR1 ReBAR & VMM P2P",
+    v2_prof_title: "专家热力图 & 预热",
+    v2_spill_title: "DF2 延迟 & NVMe 会话池",
+    v2_loop_std: "标准 48 层",
+    v2_core_exp: "核心专家",
+    v2_no_loop_sub: "未加载 Loop 适配器",
+    v2_bar1_na: "BAR1 未检测",
+    v2_rebar_ok: "全显存直通窗口 · 零 Host 拷贝",
+    v2_dynbar1_sub: "256 MiB 窗口 · 动态 VMM 管道",
+    v2_p2p_wait: "等待 TP=2 通信初始化",
+    v2_promoted: "专家预热",
+    v2_prewarm_idle: "等待预热触发",
+    v2_last_prewarm: "最近 Prefill 预热",
+    v2_prof_sub_idle: "热力图自动学习与持久化",
+    v2_rounds: "轮延迟",
+    v2_entries: "条目",
+    v2_defer_idle: "待命 / 未启用",
+    v2_spill_sub_off: "后缀优先跳过 DFlash2 · 可选 NVMe 溢出",
   },
   en: {
     kpi_decode: "Decode Throughput",
@@ -334,6 +426,27 @@ const I18N = {
     cache: "RAM", recent_gen: "Recent Gen", temp: "Temp", power: "Power",
     sm_clk: "SM Clock", mem_clk: "Mem Clock", vram: "VRAM Used", free: "Free",
     healthy: "HEALTHY · 0 Xid · 0 AER · 0 OOM",
+    v2_section: "v2.0 Engine Stack",
+    v2_subtitle: "Loop · ReBAR P2P · Pre-Warm · Defer/Spill",
+    v2_loop_title: "64L Loop / Dynamic T1↔T2",
+    v2_p2p_title: "BAR1 ReBAR & VMM P2P",
+    v2_prof_title: "Profile & Pre-Warm",
+    v2_spill_title: "Defer & NVMe Spill",
+    v2_loop_std: "Standard 48L",
+    v2_core_exp: "Core Experts",
+    v2_no_loop_sub: "No loop adapter loaded",
+    v2_bar1_na: "BAR1 N/A",
+    v2_rebar_ok: "Full VRAM Aperture · Direct P2P",
+    v2_dynbar1_sub: "256 MiB Window · Dynamic VMM Pipe",
+    v2_p2p_wait: "Awaiting TP=2 comm init",
+    v2_promoted: "Promoted",
+    v2_prewarm_idle: "Pre-Warm Idle",
+    v2_last_prewarm: "Last Prefill Pre-Warm",
+    v2_prof_sub_idle: "Adaptive Expert Heat & Persistence",
+    v2_rounds: "deferred",
+    v2_entries: "entries",
+    v2_defer_idle: "Idle / Off",
+    v2_spill_sub_off: "Suffix-First DF2 Defer · Optional NVMe Pool",
   }
 };
 
@@ -362,6 +475,181 @@ function fmtUptime(s) {
   const h = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
   return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+function fmtBar1(mib) {
+  const n = Number(mib || 0);
+  if (n >= 1024) {
+    const gib = n / 1024;
+    return `${Number.isInteger(gib) ? gib : gib.toFixed(1)} GiB`;
+  }
+  return n > 0 ? `${n} MiB` : "--";
+}
+function renderV2Features(v2) {
+  const loop = (v2 && v2.loop) || {};
+  const p2p = (v2 && v2.p2p) || {};
+  const prof = (v2 && v2.profile) || {};
+  const defer = (v2 && v2.suffix_defer) || {};
+  const spill = (v2 && v2.spill) || {};
+
+  // Tile 1: 64L Loop / Dynamic T1<->T2
+  const lTag = document.getElementById("v2-loop-tag");
+  const lMain = document.getElementById("v2-loop-main");
+  const lBadges = document.getElementById("v2-loop-badges");
+  const lSub = document.getElementById("v2-loop-sub");
+  if (loop.loaded) {
+    const passes = Number(loop.passes || 2);
+    let effL = 48;
+    const cm = String(loop.core_range || "").match(/\[(\d+),(\d+)\)/);
+    if (cm) effL = 48 + (parseInt(cm[2], 10) - parseInt(cm[1], 10)) * Math.max(0, passes - 1);
+    else if (passes >= 2) effL = 48 + 16 * (passes - 1);
+    const dt = loop.dtype ? ` · ${String(loop.dtype).toUpperCase()}` : "";
+    lTag.textContent = loop.core_range || `T=${passes}`;
+    lTag.className = "c-purple";
+    lMain.textContent = `T=${passes} (${effL}L)${dt}`;
+    lMain.className = "v2-main c-purple";
+  } else {
+    lTag.textContent = "STOCK";
+    lTag.className = "c-muted";
+    lMain.textContent = "Stock 48L (T=1)";
+    lMain.className = "v2-main c-muted";
+  }
+  const lb = [];
+  if (loop.cd_thinking) {
+    lb.push(`<span class="badge cyan">&lt;think&gt;-CD${loop.cd_omega ? ` ω=${loop.cd_omega}` : ""}</span>`);
+  } else if (loop.cd_omega) {
+    lb.push(`<span class="badge cyan">CD ω=${loop.cd_omega}</span>`);
+  }
+  if (loop.direct_t1) lb.push(`<span class="badge green">Direct-T1</span>`);
+  if (loop.think_only) lb.push(`<span class="badge gold">Think-Only</span>`);
+  if (loop.loaded && Number(loop.tp || 0) > 1) lb.push(`<span class="badge purple">TP=${loop.tp}</span>`);
+  if (!lb.length) lb.push(`<span class="badge dim">${t("v2_loop_std")}</span>`);
+  lBadges.innerHTML = lb.join("");
+  const ls = [];
+  if (Number(loop.core_experts_after || 0) > 0) {
+    ls.push(`<span>${t("v2_core_exp")} ${loop.core_experts_before}→${loop.core_experts_after}</span>`);
+  }
+  if (Number(loop.vram_mib || 0) > 0) ls.push(`<span>VRAM ${Number(loop.vram_mib).toFixed(1)} MiB</span>`);
+  lSub.innerHTML = ls.length ? ls.join("") : `<span>${t("v2_no_loop_sub")}</span>`;
+
+  // Tile 2: BAR1 ReBAR & VMM P2P
+  const pTag = document.getElementById("v2-p2p-tag");
+  const pMain = document.getElementById("v2-p2p-main");
+  const pBadges = document.getElementById("v2-p2p-badges");
+  const pSub = document.getElementById("v2-p2p-sub");
+  const bar1 = Number(p2p.bar1_mib || 0);
+  if (p2p.enabled) {
+    pTag.textContent = "P2P ON";
+    pTag.className = "c-green";
+  } else if (p2p.mode) {
+    pTag.textContent = "HOST";
+    pTag.className = "c-gold";
+  } else {
+    pTag.textContent = "STANDBY";
+    pTag.className = "c-muted";
+  }
+  if (bar1 >= 1024) {
+    pMain.textContent = `${fmtBar1(bar1)} ReBAR`;
+    pMain.className = "v2-main c-green";
+  } else if (bar1 > 0) {
+    pMain.textContent = `${bar1} MiB DynBAR1`;
+    pMain.className = "v2-main c-gold";
+  } else {
+    pMain.textContent = t("v2_bar1_na");
+    pMain.className = "v2-main c-muted";
+  }
+  const pb = [];
+  if (p2p.enabled) pb.push(`<span class="badge green">${esc(p2p.mode || "p2p")} P2P</span>`);
+  else if (p2p.mode) pb.push(`<span class="badge gold">${esc(p2p.mode)}</span>`);
+  if (Number(p2p.vmm_pipe_mib || 0) > 0) pb.push(`<span class="badge cyan">vmm_pipe ${p2p.vmm_pipe_mib} MiB</span>`);
+  else if (p2p.enabled) pb.push(`<span class="badge dim">vmm_pipe 0 MiB</span>`);
+  pBadges.innerHTML = pb.length ? pb.join("") : `<span class="badge dim">TP=2 P2P</span>`;
+  pSub.textContent = bar1 >= 1024 ? t("v2_rebar_ok") : (bar1 > 0 ? t("v2_dynbar1_sub") : t("v2_p2p_wait"));
+
+  // Tile 3: Profile & Pre-Warm
+  const fTag = document.getElementById("v2-prof-tag");
+  const fMain = document.getElementById("v2-prof-main");
+  const fBadges = document.getElementById("v2-prof-badges");
+  const fSub = document.getElementById("v2-prof-sub");
+  const saves = Number(prof.saves_count || 0);
+  const promoted = Number(prof.prewarm_promoted || 0);
+  const pwG0 = Number(prof.prewarm_gpu0 || 0);
+  const pwG1 = Number(prof.prewarm_gpu1 || 0);
+  if (prof.loaded_learned || saves > 0) {
+    fTag.textContent = "LEARNED";
+    fTag.className = "c-cyan";
+  } else {
+    fTag.textContent = "STATIC";
+    fTag.className = "c-muted";
+  }
+  if (promoted > 0) {
+    fMain.textContent = `${promoted} ${t("v2_promoted")}`;
+    fMain.className = "v2-main c-cyan";
+  } else if (prof.loaded_learned) {
+    fMain.textContent = "Learned Auto-Save";
+    fMain.className = "v2-main c-green";
+  } else {
+    fMain.textContent = t("v2_prewarm_idle");
+    fMain.className = "v2-main c-muted";
+  }
+  const fb = [];
+  if (prof.loaded_learned) fb.push(`<span class="badge green">Learned Loaded</span>`);
+  if (saves > 0) {
+    fb.push(`<span class="badge cyan">Auto-Save ×${saves}${prof.last_saved_reason ? ` (${esc(prof.last_saved_reason)})` : ""}</span>`);
+  } else if (prof.loaded_learned) {
+    fb.push(`<span class="badge dim">Auto-Save Ready</span>`);
+  }
+  if (pwG0 > 0 || pwG1 > 0) fb.push(`<span class="badge purple">GPU0 ${pwG0} + GPU1 ${pwG1}</span>`);
+  fBadges.innerHTML = fb.length ? fb.join("") : `<span class="badge dim">Static Profile</span>`;
+  fSub.textContent = promoted > 0
+    ? `${t("v2_last_prewarm")} ${Number(prof.prewarm_ms || 0).toFixed(1)} ms`
+    : t("v2_prof_sub_idle");
+
+  // Tile 4: DF2 Defer & NVMe Spill
+  const sTag = document.getElementById("v2-spill-tag");
+  const sMain = document.getElementById("v2-spill-main");
+  const sBadges = document.getElementById("v2-spill-badges");
+  const sSub = document.getElementById("v2-spill-sub");
+  const defR = Number(defer.deferred_rounds || 0);
+  const fbR = Number(defer.fallback_rounds || 0);
+  if (spill.enabled) {
+    sTag.textContent = "NVME ON";
+    sTag.className = "c-green";
+  } else if (defR > 0) {
+    sTag.textContent = "DF2 DEFER";
+    sTag.className = "c-gold";
+  } else {
+    sTag.textContent = "STANDBY";
+    sTag.className = "c-muted";
+  }
+  if (defR > 0) {
+    sMain.textContent = `DF2 ${defR} ${t("v2_rounds")}`;
+    sMain.className = "v2-main c-gold";
+  } else if (spill.enabled) {
+    sMain.textContent = `NVMe ${spill.entries || 0} ${t("v2_entries")}`;
+    sMain.className = "v2-main c-green";
+  } else {
+    sMain.textContent = t("v2_defer_idle");
+    sMain.className = "v2-main c-muted";
+  }
+  const sb = [];
+  sb.push(`<span class="badge ${defR > 0 ? "gold" : "dim"}">df2 defer ${defR} · fb ${fbR}</span>`);
+  if (spill.enabled) {
+    sb.push(`<span class="badge green">Spill ${spill.entries || 0} · ${spill.used_mib || 0}/${spill.budget_mib || 0} MiB</span>`);
+  } else {
+    sb.push(`<span class="badge dim">NVMe Spill OFF</span>`);
+  }
+  sBadges.innerHTML = sb.join("");
+  if (spill.enabled) {
+    const msPart = Number(spill.last_ms || 0) > 0 ? ` · ${Number(spill.last_ms).toFixed(1)} ms` : "";
+    sSub.textContent = `Out ${spill.spills_count || 0} · In ${spill.restores_count || 0}${msPart}`;
+  } else {
+    sSub.textContent = t("v2_spill_sub_off");
+  }
 }
 
 function renderChart(pts) {
@@ -479,6 +767,9 @@ function render(d) {
   document.getElementById("kpi-restore").textContent = conv.last_restore_ms != null ? `${t("restore")} ${conv.last_restore_ms} ms (${conv.last_restore_tokens})` : `${t("restore")} --`;
   document.getElementById("kpi-park-mb").textContent = `${t("cache")} ${(conv.parked_mib || 0).toFixed(0)} MiB`;
 
+  // v2.0 Engine Stack 4-tile strip
+  renderV2Features(d.v2_features || eng.v2_features || {});
+
   // GPU Cards
   const gGrid = document.getElementById("gpu-grid");
   gGrid.innerHTML = gpus.map(g => {
@@ -486,16 +777,21 @@ function render(d) {
     const pPct = g.power_limit_w > 0 ? Math.min(100, (g.power_w / g.power_limit_w) * 100) : 0;
     const vCol = g.vram_free_mib < 120 ? "linear-gradient(90deg,#ff5f6d,#ffbe28)" : "linear-gradient(90deg,#00d4ff,#00e676)";
     const mrrsBadge = g.pcie_mrrs_bytes > 0 ? `MRRS ${g.pcie_mrrs_bytes}B` : "PCIe";
+    const bar1Pill = g.bar1_mib > 0
+      ? `<span class="pill ${g.bar1_mib >= 1024 ? 'green' : 'gold'}">BAR1 ${fmtBar1(g.bar1_mib)}</span>`
+      : "";
+    const bar1Sub = g.bar1_mib > 0 ? ` · BAR1 ${fmtBar1(g.bar1_mib)}` : "";
     return `
       <div class="card">
         <div class="gpu-head">
           <div class="gpu-name">
             <span class="pill cyan">GPU ${g.index}</span>
-            <span>${g.name}</span>
+            <span>${esc(g.name)}</span>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <span class="pill">Gen${g.pcie_gen} x${g.pcie_width}</span>
             <span class="pill ${g.pcie_mrrs_bytes === 4096 ? 'green' : 'gold'}">${mrrsBadge}</span>
+            ${bar1Pill}
           </div>
         </div>
         <div class="gpu-stats">
@@ -514,7 +810,7 @@ function render(d) {
         <div class="bar-row">
           <div class="bar-label">
             <span>${t("power")}: ${g.power_w} W / ${g.power_limit_w} W cap</span>
-            <span>Util ${g.util_pct}% · ${g.pcie_bdf}</span>
+            <span>Util ${g.util_pct}% · ${esc(g.pcie_bdf)}${bar1Sub}</span>
           </div>
           <div class="bar-track"><div class="bar-fill" style="width:${pPct.toFixed(1)}%;background:linear-gradient(90deg,#ffbe28,#00e676)"></div></div>
         </div>

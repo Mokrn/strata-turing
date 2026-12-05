@@ -4080,6 +4080,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
+    args += conversation_spill_args(cfg, args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
@@ -4150,6 +4151,35 @@ def pool_cores_args(cfg: dict, args: list[str]) -> list[str]:
               "(the CPU workers keep their default placement)", flush=True)
         return []
     return ["--pool-cores", text]
+
+
+def conversation_spill_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
+    """Phase P2-1 (opt-in): "conversation_spill_dir" (NVMe/SSD directory) and optional "conversation_spill_gib"
+    (budget in GiB; 0 = auto) in config JSON -> pass --conversation-spill-dir / --conversation-spill-gib when
+    the engine binary supports --conversation-spill-dir.  Explicit engine args already in `args` take precedence."""
+    spill_dir = cfg.get("conversation_spill_dir")
+    spill_gib = cfg.get("conversation_spill_gib")
+    dir_str = spill_dir.strip() if isinstance(spill_dir, str) else ""
+    if not dir_str and spill_gib is None:
+        return []
+    if exe:
+        try:
+            resolved = engine_binary(exe, cfg)
+        except Exception:  # noqa: BLE001
+            resolved = exe
+        if engine_has_text(resolved, b"--conversation-spill-dir") is not True:
+            return []
+    out: list[str] = []
+    if dir_str and "--conversation-spill-dir" not in args:
+        out += ["--conversation-spill-dir", dir_str]
+    if spill_gib is not None and "--conversation-spill-gib" not in args:
+        if isinstance(spill_gib, int) and not isinstance(spill_gib, bool) and spill_gib >= 0:
+            if out or "--conversation-spill-dir" in args:
+                out += ["--conversation-spill-gib", str(spill_gib)]
+        else:
+            print(f'[strata] "conversation_spill_gib" must be a nonnegative integer, not {spill_gib!r}: ignored',
+                  flush=True)
+    return out
 
 
 def profile_shape(path: str) -> tuple[int, int] | None:

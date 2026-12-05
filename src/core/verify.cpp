@@ -6172,9 +6172,49 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
 
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
-    if (no_window_eviction_ || keep_t < 1) return true;
-    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    if (no_window_eviction_ || keep_t < 0) return true;
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+    // Prefer evicting from the inactive loop/bypass graph bank first (even when keep_t == 0 for tree/commit graphs)
+    // so switching T=1 <-> T=2 under tight VRAM reserves (or STRATA_TP_BIG_BAR1=1) never OOMs.
+    for (int s = 1; s >= 0; --s) {
+        for (int t = top; t >= 1; --t) {
+            for (int nr = 0; nr < 2; ++nr) {
+                cudaGraphExec_t& e = nr ? bypass_graphs_.exec_nr[s][t] : bypass_graphs_.exec[s][t];
+                if (e != nullptr) {
+                    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                        err = "verify: synchronizing before bypass graph eviction failed";
+                        return false;
+                    }
+                    cudaGraphExecDestroy(e);
+                    e = nullptr;
+                    (nr ? bypass_graphs_.launched_nr : bypass_graphs_.launched)[s][t] = false;
+                    evicted = true;
+                    return true;
+                }
+            }
+        }
+    }
+    {
+        auto victim_it = exec_tree_.end();
+        for (auto it = exec_tree_.begin(); it != exec_tree_.end(); ++it) {
+            if (it->second.exec != nullptr &&
+                (victim_it == exec_tree_.end() || it->second.last_use < victim_it->second.last_use)) {
+                victim_it = it;
+            }
+        }
+        if (victim_it != exec_tree_.end()) {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: synchronizing before tree graph eviction failed";
+                return false;
+            }
+            cudaGraphExecDestroy(victim_it->second.exec);
+            victim_it->second.exec = nullptr;
+            evicted = true;
+            return true;
+        }
+    }
+    if (keep_t < 1) return true;
+    bool have[strata::kernels::kWindowMaxT + 1] = {};
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
@@ -6308,9 +6348,10 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     if (freed > 0)
         std::fprintf(stderr, "strata verify: no VRAM for a new window graph: freed the graphs of %d older batch slot "
                              "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, exec_bm_.size());
-    // #3702: a single-request window with nothing of a batch left to free: free the graphs of other window sizes
+    // #3702: a single-request window (or tree/commit graph with keep_t == 0) with nothing of a batch left to free:
+    // evict inactive bypass graphs / tree graphs first, then other window sizes.
     int freed_sizes = 0;
-    for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t > 0;) {
+    for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t >= 0;) {
         (void) cudaGetLastError();
         if (!evict_window_graph(keep_t, evicted, err)) return false;
         if (evicted) {

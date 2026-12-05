@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zongxinqian/strata-ampere/releases/latest"><img src="https://img.shields.io/badge/Release-v1.9.1-00d4ff.svg" alt="Latest Release v1.9.1"></a>
+  <a href="https://github.com/zongxinqian/strata-ampere/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.0-00d4ff.svg" alt="Latest Release v2.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
   <a href="README.en.md"><img src="https://img.shields.io/badge/Language-English-00b894.svg" alt="English"></a>
   <img src="https://img.shields.io/badge/PCIe%204.0%20P2P-50.86%20GB%2Fs-00e676.svg" alt="50.86 GB/s P2P">
@@ -27,8 +27,8 @@
 - **真 `TP=2 + EP=2` + `50.86 GB/s` PCIe 4.0 P2P**：全 48 层张量并行 + 24,576 专家非重叠双卡常驻（约 `10,000+` 热专家驻留 40 GB 显存）；通过 CUDA Driver VMM 选择性映射 + 1-Hop Push-Write，在 **原生 `256 MiB` Dynamic BAR1** 或 **`32 GiB` ReBAR** 上均零 OOM 跑满卡间直连。
 - **Ampere `sm_86` 全栈零溢出 Tensor Core 微核**：面向 68-SM `sm_86` 定制 2-Stage `cp.async` + `mma.sync.m16n8k32` INT8 TC（覆盖 DFlash2、MoE、Dense 与 LM Head）及 `mma.sync.m16n8k16` BF16 注意力，全部经 `cuobjdump` 验证 `STACK:0 LOCAL:0`。
 - **端到端投机解码闭环**：DFlash2 `Q4_0` 106K CJK 双卡 TP=2 草稿头 + 图内无损概率拒收采样（消除全词表回传）+ `256K` 持久化后缀树 + 在线代价动态选窗。
-- **原生 TP=2 循环深度推理（`v1.9.1` `--loop-adapter`）**：零基础权重改动，运行时一键启用 `16–31` 层循环（等效 `64` 层）；精确交错 GDN V-head 分片、**0 额外跨卡 AllReduce**、`T` 加权核心层专家排布与 `float4` 纯 FP32 LoRA 核，输出 Token 直减近四成、复杂任务总等待时间反超原版。
-- **3 引擎异构 Prefill & 极速多轮恢复**：双卡 + Zen 2 AVX2 三引擎协同、`72 × 1 GiB` 静态大页专家池 + `2 MiB` THP PLE、并行跨卡会话快照，**`205K` 上下文追问首字低至 `0.8 s`**；完整修复 TP=2 `--vision` 多模态推理（PR #2）。
+- **单服务 TP=2 动态 `T=1↔T=2` 循环推理（`v2.0.0` `--loop-adapter`）**：零基础权重改动，单进程同时支持按请求切换 `loop_passes: 1 | 2`、`--loop-direct-t1` 直出自动走 48 层满速、`<think>` 门控 `LoopCD-Hidden` 与可选 `--loop-think-only` 阶段切换（含 `loop_key` 会话隔离与跨图库防 OOM 驱逐）；64 层 Greedy 实测高达 **`130.9 tok/s`**，复杂任务总输出 `-39.6%`、总等待时间反超原版。
+- **3 引擎异构 Prefill、NVMe 会话池 & 极速多轮恢复**：双卡 + Zen 2 AVX2 三引擎协同、QSA `prompt_attn_i8v3` 逐位无损输出门融合、`72 × 1 GiB` 静态大页 + `2 MiB` THP PLE、`STRATA_SOLO_DF2_DEFER` 环安全草稿跳过、学习型专家热力图自动持久化、`32 GiB ReBAR` `64 MiB` 大窗口 VMM P2P，以及支持 TP=2 的 **NVMe 磁盘会话快照池**（`--conversation-spill-dir`）与升级版 8080 实时监控面板。
 
 ---
 
@@ -86,12 +86,13 @@ python3 serve/server.py --config /path/to/your-strata-config.json
 
 启动后即可通过 `http://<server-ip>:8080/` 访问内置实时监控面板，或通过 `/v1/chat/completions` 调用兼容 OpenAI 的 API。
 
-### 3. 一键开启 64 层循环思考模式（可选）
+### 3. 一键开启 64 层循环思考与动态 `T=1↔T=2`（可选）
 
-下载 [ckpt_final.safetensors](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（268 MB），在启动参数或 `user_args` 中追加即可（不传该参数时 100% 零开销保持标准 48 层模式）：
+下载 [ckpt_final.safetensors](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（268 MB），在启动参数中追加即可（配合 `--loop-direct-t1` 可让直出请求自动走 48 层满速，思考请求走 64 层）：
 
 ```bash
---loop-adapter /path/to/ckpt_final.safetensors --loop-passes 2 --spec 10
+--loop-adapter /path/to/ckpt_final.safetensors --loop-passes 2 --loop-cd-thinking --spec 10
+# 在 serve/server.py 或配置中开启 --loop-direct-t1，按需开启 --conversation-spill-dir /path/to/nvme_spill
 ```
 
 > **完整宿主机环境复现**（`50.86 GB/s` 动态 BAR1 P2P 内核补丁、一键回退脚本、`72 × 1 GiB` 静态大页、`240W` 超频/ACS/DMA 调优与排坑 FAQ）请查阅独立文档：**[docs/AMPERE_P2P_SETUP.md](docs/AMPERE_P2P_SETUP.md)**。
@@ -113,6 +114,7 @@ python3 serve/server.py --config /path/to/your-strata-config.json
 
 完整更新日志、单因子消融与二进制发布请参阅 **[GitHub Releases](https://github.com/zongxinqian/strata-ampere/releases)**：
 
+- **[v2.0.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v2.0.0)** — 全栈三阶段里程碑：**P0** 单服务 TP=2 动态 `T=1↔T=2` + `<think>` 门控 + `GR_DOWN_RPW=1`（64L Greedy 达 `130.9 tok/s`）；**P1** QSA `i8v3` 逐位无损输出门融合 + `32G ReBAR 64M` VMM P2P + 环安全 `SOLO_DF2_DEFER` + 专家热力图自动持久化；**P2** TP=2 NVMe 磁盘会话快照池（`STAGES01` + `loop_key` 隔离）+ 8080 面板 `v2.0` 增强状态卡
 - **[v1.9.1](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.9.1)** — 100% 无损 Looped `T=2` 深度调优（`T` 加权 `16..31` 核心专家重排、`float4` 纯 FP32 LoRA 核、`L47`/非 LoRA 融合恢复、`|loopT=N` 代价隔离；Greedy 飙至 `118.5 tok/s`，`+14.3%`）
 - **[v1.9.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.9.0)** — 首创 TP=2 BAR1 P2P 原生 `--loop-adapter` 循环核心（0 额外 AllReduce，总输出 `-39.6%`，墙钟耗时 `-11.7%`）+ 合并 PR #2（修复 TP=2 `--vision` 多模态）
 - **[v1.8.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.8.0)** — 全栈 `sm_86` INT8 TC（DFlash2 / MoE / Dense）+ DFlash2 图内无损概率拒收采样 + 3 引擎 Prefill + 2 MiB THP PLE（`122K` 峰值 `197.8 tok/s`，`205K` 追问 TTFT `799 ms`）

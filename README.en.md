@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zongxinqian/strata-ampere/releases/latest"><img src="https://img.shields.io/badge/Release-v1.9.1-00d4ff.svg" alt="Latest Release v1.9.1"></a>
+  <a href="https://github.com/zongxinqian/strata-ampere/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.0-00d4ff.svg" alt="Latest Release v2.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
   <a href="README.md"><img src="https://img.shields.io/badge/语言-简体中文-00b894.svg" alt="简体中文"></a>
   <img src="https://img.shields.io/badge/PCIe%204.0%20P2P-50.86%20GB%2Fs-00e676.svg" alt="50.86 GB/s P2P">
@@ -27,8 +27,8 @@
 - **True `TP=2 + EP=2` + `50.86 GB/s` PCIe 4.0 P2P**: All 48 layers tensor-parallel with ~`10,000+` disjoint hot experts resident across 40 GB VRAM. Selective CUDA Driver VMM peer mapping + 1-hop Push-Write delivers full-duplex P2P on either **native `256 MiB` Dynamic BAR1** or **`32 GiB` ReBAR** with zero OOM.
 - **Zero-Spill Ampere `sm_86` Tensor Core Kernels**: Custom 2-stage `cp.async` + `mma.sync.m16n8k32` INT8 TC (DFlash2, MoE, Dense, LM Head) and `mma.sync.m16n8k16` BF16 attention tuned for 68-SM `sm_86` (`STACK:0 LOCAL:0`).
 - **End-to-End Speculative Decoding**: Vocab-parallel TP=2 `DFlash2 Q4_0` CJK draft head + in-graph lossless probabilistic rejection sampling + `256K` persistent suffix tree + live-cost adaptive windowing.
-- **Native TP=2 Recurrent-Depth Looping (`v1.9.1` `--loop-adapter`)**: Zero base-weight changes; loops layers `16..31` (`T=2..8`, effective `64` layers) with exact interleaved GDN V-head sharding, **0 extra AllReduces**, `T`-weighted core expert residency, and `float4` pure FP32 LoRA kernels — cutting output tokens by `39.6%` and beating Stock `T=1` in wall-clock completion time.
-- **3-Engine Heterogeneous Prefill & Sub-Second Long-Context Restore**: Dual-GPU + Zen 2 AVX2 prefill, `72 × 1 GiB` Static HugePages + `2 MiB` THP PLE, parallel cross-GPU session snapshots (**`799 ms` follow-up TTFT at `205K` context**), plus TP=2 `--vision` support (PR #2).
+- **Single-Server Dynamic TP=2 `T=1↔T=2` Recurrent Looping (`v2.0.0` `--loop-adapter`)**: Zero base-weight changes; per-request `loop_passes: 1 | 2`, `--loop-direct-t1` auto-routing for non-thinking prompts, `<think>`-gated `LoopCD-Hidden`, opt-in `--loop-think-only`, `loop_key` KV isolation, and cross-bank graph eviction — up to **`130.9 tok/s`** on 64L Greedy while cutting output tokens by `39.6%`.
+- **3-Engine Prefill, NVMe Conversation Spill & Live Telemetry**: Bit-exact QSA `prompt_attn_i8v3` gate+FP16 epilogue fusion, `72 × 1 GiB` HugePages + `2 MiB` THP PLE, wrap-safe `STRATA_SOLO_DF2_DEFER`, auto-persisted learned expert profiles, `32 GiB ReBAR` `64 MiB` VMM P2P, TP=2 **NVMe disk conversation spill** (`--conversation-spill-dir`), and upgraded Port 8080 dashboard.
 
 ---
 
@@ -113,6 +113,7 @@ Download [ckpt_final.safetensors](https://huggingface.co/alesha-pro/Looped-Qwen3
 
 See **[GitHub Releases](https://github.com/zongxinqian/strata-ampere/releases)** for complete changelogs and ablation notes:
 
+- **[v2.0.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v2.0.0)** — P0/P1/P2 full-stack release: single-server TP=2 dynamic `T=1↔T=2` + `<think>` gating + `GR_DOWN_RPW=1` (`130.9 tok/s` 64L Greedy); bit-exact QSA `i8v3` gate fusion + `32G ReBAR 64M` VMM P2P + `SOLO_DF2_DEFER` + auto-persisted learned profiles; TP=2 NVMe conversation spill (`STAGES01` + `loop_key`) + Port 8080 v2.0 feature telemetry
 - **[v1.9.1](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.9.1)** — 100% lossless Looped `T=2` tuning (`T`-weighted `16..31` core profile, `float4` pure FP32 LoRA, restored `L47`/non-LoRA fusion, `|loopT=N` draft-cost key; `118.5 tok/s` Greedy, `+14.3%`)
 - **[v1.9.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.9.0)** — Native TP=2 BAR1 P2P `--loop-adapter` recurrent core (`0` extra AllReduces, `-39.6%` tokens, `-11.7%` wall-clock) + PR #2 TP=2 `--vision` fix
 - **[v1.8.0](https://github.com/zongxinqian/strata-ampere/releases/tag/v1.8.0)** — Full-stack `sm_86` INT8 TC + in-graph DFlash2 probabilistic rejection sampling + 3-engine prefill + 2 MiB THP PLE (`197.8 tok/s` peak @ `122K`, `799 ms` TTFT @ `205K`)
