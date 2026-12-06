@@ -17,6 +17,7 @@ On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, 
 - **2,360.0 tok/s** median 32K fresh prefill (TTFT **13.62 s**)
 - **101.9 tok/s** aggregate 4-client burst throughput
 - **100K-context production workloads**: **2,158–2,248 tok/s** fresh prefill and **106–124 tok/s** decode at 90K–104K context.
+- **vs official Strata production telemetry on this same machine & model**: **+37.7%** short-chat decode, **+38.8%** agent decode, **+76–189%** fresh prefill (Benchmark Results §1).
 
 ---
 
@@ -34,26 +35,33 @@ On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, 
 
 ## Benchmark Results
 
-### 1. Standard Suite (`tools/strata_bench.py --clients 4 --long`)
+### 1. Wave 9 vs Official Strata (same machine, same model)
 
-Measured on `Qwen3.8-Flash-Next-UD-Q4_K_XL` (temperature `0`, thinking off, 3 runs per test, median with min–max range):
+**Wave 9 column**: standard suite (`tools/strata_bench.py --clients 4 --long`) on `Qwen3.8-Flash-Next-UD-Q4_K_XL` (temperature `0`, thinking off, 3 runs per test, median with min–max range).
+**Official column**: production telemetry from the official Strata engine's own serve log on this same z4g4 — protocol and caveats in footnote †.
 
-| Metric | Wave 3 (`98763c54`) | Wave 9 (`9031c97`) | Wave 9 Range | Delta |
+| Metric | Official Strata † (production telemetry) | Wave 9 (`9031c97`) | Wave 9 Range | Delta |
 | --- | ---: | ---: | --- | ---: |
-| **Chat Decode** | 95.40 tok/s | **111.80 tok/s** | 71.50 – 151.10 | **+17.2%** |
-| **Chat TTFT** | 0.33 s | **0.26 s** | 0.23 – 0.39 s | **-22.2%** |
-| **4K Fresh Prefill** | 1,908.30 tok/s | **2,036.70 tok/s** | 1,861.8 – 2,113.5 | **+6.7%** |
-| **4K TTFT** | 2.13 s | **2.00 s** | 1.93 – 2.19 s | **-6.4%** |
-| **16K Fresh Prefill** | 2,219.90 tok/s | **2,325.60 tok/s** | 2,315.7 – 2,366.1 | **+4.8%** |
-| **16K TTFT** | 7.28 s | **6.95 s** | 6.83 – 6.98 s | **-4.5%** |
-| **32K Fresh Prefill** | 2,285.10 tok/s | **2,360.00 tok/s** | 2,349.1 – 2,373.4 | **+3.3%** |
-| **32K TTFT** | 14.10 s | **13.62 s** | 13.55 – 13.69 s | **-3.4%** |
-| **Agent 5-Turn Decode** | 90.10 tok/s | **107.60 tok/s** | 68.80 – 131.40 | **+19.4%** |
-| **Agent Cache Hit** | 70.12% | **70.17%** | 68.76% – 70.27% | +0.1% |
-| **Agent TTFT (median)** | 2.34 s | **2.29 s** | 1.50 – 70.47 s* | **-2.4%** |
-| **4-Client Burst Total** | 76.51 tok/s | **101.89 tok/s** | 68.69 – 106.83 | **+33.2%** |
+| **Chat Decode** | 81.2 tok/s (n=396) | **111.80 tok/s** | 71.50 – 151.10 | **+37.7%** |
+| **Chat TTFT** | — | **0.26 s** | 0.23 – 0.39 s | — |
+| **4K Fresh Prefill** | 704 tok/s (n=366, 3–6K) | **2,036.70 tok/s** | 1,861.8 – 2,113.5 | **+189.3%** |
+| **4K TTFT** | — | **2.00 s** | 1.93 – 2.19 s | — |
+| **16K Fresh Prefill** | 1,256 tok/s (n=152, 12–20K) | **2,325.60 tok/s** | 2,315.7 – 2,366.1 | **+85.2%** |
+| **16K TTFT** | — | **6.95 s** | 6.83 – 6.98 s | — |
+| **32K Fresh Prefill** | 1,338 tok/s (n=61, 28–40K) | **2,360.00 tok/s** | 2,349.1 – 2,373.4 | **+76.4%** |
+| **32K TTFT** | — | **13.62 s** | 13.55 – 13.69 s | — |
+| **Agent 5-Turn Decode** | 77.5 tok/s (n=961, 1–60K ctx) | **107.60 tok/s** | 68.80 – 131.40 | **+38.8%** |
+| **Agent Cache Hit** | — ‡ | **70.17%** | 68.76% – 70.27% | — |
+| **Agent TTFT (median)** | — | **2.29 s** | 1.50 – 70.47 s* | — |
+| **4-Client Burst Total** | — | **101.89 tok/s** | 68.69 – 106.83 | — |
+| **Long-Context Fresh Prefill (60–135K)** | 1,540 tok/s (n=439) | **2,158 – 2,248 tok/s** | 90K–104K telemetry (§2) | **+40 – 46%** |
+| **Long-Context Decode (ctx ≥ 60K)** | 74.0 tok/s (n=9,145) | **87.7 – 124.4 tok/s** | 90K–104K telemetry (§2) | **+19 – 68%** |
 
 *\*Note: 3 individual agent turns hit external-request queueing spikes (48–70 s) on the single-slot live server; median TTFT remains 2.29 s.*
+
+† *Official column: ~4 weeks (2026-10-30 → 2026-11-28, up to the fork cutover) of production telemetry from the official Strata engine's own serve log (`/data/strata/strata-q4kxl.log`) on the **same machine**, same `Qwen3.8-Flash-Next-UD-Q4_K_XL` model, official recommended dual-GPU config (`--layer-split 26`, `--spec 4`, FP8 PLE). Medians over all real traffic per context band (n = sample count), engine self-timed — same tok/s basis as the Wave 9 suite, but mixed production traffic rather than a controlled suite run. TTFT and burst rows: no official same-protocol data (HTTP overhead sits outside the engine log).*
+
+‡ *No official same-protocol cache-hit figure; the official-era hit rate on mixed production traffic ran 82–93% (long reused system prompts) — different basis, not directly comparable to the fresh-tagged suite.*
 
 ### 2. Long-Context Production Telemetry (Wave 9, 50K–104K Context)
 
