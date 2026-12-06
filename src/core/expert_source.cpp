@@ -5043,7 +5043,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
-                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident on GPU0
+                if (d.tp_res1 != nullptr && d.tp_res1[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident on GPU1 (TP=2)
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;

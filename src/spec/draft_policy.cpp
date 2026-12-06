@@ -605,7 +605,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
             return p;
         }
     }
-    const double base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double base = mtp_tokens(p.t) / live_eff_cost_ms(p.t);
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
@@ -613,7 +613,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) continue;
-        const double r = e / cost_ms(k + 1);
+        const double r = e / live_eff_cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
@@ -694,6 +694,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
     }
+    update_live_cost_scale(t, round_ms);
     rounds_ += 1.0;
     if (lookup) {
         const int b = bucket(match);
@@ -1046,7 +1047,29 @@ bool tree_rop_env() {
     }();
     return on;
 }
+bool spec_live_cost_env() {
+    static const bool on = [] {
+        const char* s = std::getenv("STRATA_SPEC_LIVE_COST");
+        return s != nullptr && s[0] == '1';
+    }();
+    return on;
+}
 }  // namespace
+
+void DraftPolicy::update_live_cost_scale(int t, double round_ms) {
+    if (!(round_ms > 0.0 && round_ms < 200.0)) return;
+    const double base = cost_ms(t);
+    if (!(base > 1e-3)) return;
+    const double ratio = std::clamp(round_ms / base, 0.55, 1.85);
+    live_cost_scale_ = std::clamp(0.80 * live_cost_scale_ + 0.20 * ratio, 0.75, 1.45);
+}
+
+double DraftPolicy::live_eff_cost_ms(int t) const {
+    const double ct = cost_ms(t);
+    if (!spec_live_cost_env() || t <= 1) return ct;
+    const double c1 = cost_ms(1);
+    return c1 + std::max(0.0, ct - c1) * live_cost_scale_;
+}
 
 DraftPolicy::ChainSnapshot DraftPolicy::chain_snapshot(int cap) const {
     ChainSnapshot sn;
@@ -1062,7 +1085,7 @@ DraftPolicy::ChainSnapshot DraftPolicy::chain_snapshot(int cap) const {
         sn.pa_ok_d1[b] = pa_ok_d1_[b]; sn.pa_n_d1[b] = pa_n_d1_[b];
     }
     for (int r = 1; r <= kMaxT && r < 9; ++r) {
-        sn.cost_ms[r] = cost_ms(r);
+        sn.cost_ms[r] = live_eff_cost_ms(r);
         sn.probe_ok[r] = (!fixed_ && cost_n_[bk_][r] < kProbes) ? 1 : 0;
         sn.stale[r] = (robust_ && !fixed_ && cost_n_[bk_][r] > 0 && (rounds_ - last_[bk_][r] > 64.0)) ? 1 : 0;
     }
@@ -1077,14 +1100,14 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     const bool rr = r_op > 0.0;
     if (idx == 0) {
         st = ChainState{};
-        st.best_v = rr ? (1.0 - r_op * cost_ms(1)) : (1.0 / cost_ms(1));
+        st.best_v = rr ? (1.0 - r_op * live_eff_cost_ms(1)) : (1.0 / live_eff_cost_ms(1));
     }
     const double a = draft_rate(p, idx);
     st.q *= a;
     st.e += st.q;
     const int rows = idx + 2;
     if (rows <= cap) {
-        const double v = rr ? (st.e - r_op * cost_ms(rows)) : (st.e / cost_ms(rows));
+        const double v = rr ? (st.e - r_op * live_eff_cost_ms(rows)) : (st.e / live_eff_cost_ms(rows));
         if (rr ? (v > st.best_v) : (v > st.best_v * (1.0 + margin_ / 3.0))) {
             st.best_v = v;
             st.best_rows = rows;
@@ -1104,10 +1127,10 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did (or opt0 at step 0), could they beat best?
     const double a_opt = (idx == 0 && opt0 > a) ? opt0 : a;
-    const double v1 = rr ? ((st.e + st.q * a_opt) - r_op * cost_ms(rows + 1)) : ((st.e + st.q * a_opt) / cost_ms(rows + 1));
+    const double v1 = rr ? ((st.e + st.q * a_opt) - r_op * live_eff_cost_ms(rows + 1)) : ((st.e + st.q * a_opt) / live_eff_cost_ms(rows + 1));
     const double v2 = rows + 2 <= cap
-        ? (rr ? ((st.e + st.q * a_opt + st.q * a_opt * a) - r_op * cost_ms(rows + 2))
-              : ((st.e + st.q * a_opt + st.q * a_opt * a) / cost_ms(rows + 2)))
+        ? (rr ? ((st.e + st.q * a_opt + st.q * a_opt * a) - r_op * live_eff_cost_ms(rows + 2))
+              : ((st.e + st.q * a_opt + st.q * a_opt * a) / live_eff_cost_ms(rows + 2)))
         : (rr ? -1e9 : 0.0);
     const bool next_stale = allow_hiconf && robust_ && !fixed_ && cost_n_[bk_][rows + 1] > 0 && (rounds_ - last_[bk_][rows + 1] > 64.0) && st.q * a >= 0.35;
     const bool beat = rr ? (std::max(v1, v2) > st.best_v) : (std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0));
@@ -1127,7 +1150,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     t_mtp = std::clamp(t_mtp, 1, max_t_);
     const int kmax = std::min(k_avail, max_t_ - t_mtp);
     if (kmax <= 0) return 0;
-    const double e0 = mtp_tokens(t_mtp), base = e0 / cost_ms(t_mtp), c = chain_rate(match);
+    const double e0 = mtp_tokens(t_mtp), base = e0 / live_eff_cost_ms(t_mtp), c = chain_rate(match);
     p_mtp = std::clamp(p_mtp, 0.0, 1.0);
     double gain = 0.0, ci = 1.0, best = 0.0;
     int best_k = 0;
@@ -1135,7 +1158,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
         ci *= c;
         gain += ci;
         if (!allowed(t_mtp + k)) continue;
-        const double r = (e0 + p_mtp * gain) / cost_ms(t_mtp + k);
+        const double r = (e0 + p_mtp * gain) / live_eff_cost_ms(t_mtp + k);
         if (r > best) { best = r; best_k = k; }
     }
     const int t_full = fit(t_mtp + kmax), k_full = t_full - t_mtp;
@@ -1159,6 +1182,7 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
     }
+    update_live_cost_scale(t, round_ms);
     rounds_ += 1.0;
     // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
@@ -1235,12 +1259,12 @@ DraftPolicy::TreePick DraftPolicy::choose_tree(const float* draft_p, const float
         e_a[i + 1] = e_a[i] + surv_a[i + 1];
     }
 
-    double best_lin_v = score(1.0, cost_ms(1));
+    double best_lin_v = score(1.0, live_eff_cost_ms(1));
     int best_lin_t = 1;
     for (int na = 1; na <= nd; ++na) {
         const int t = 1 + na;
         if (t > max_t_ || !allowed(t)) continue;
-        const double v = score(e_a[na], cost_ms(t));
+        const double v = score(e_a[na], live_eff_cost_ms(t));
         if (v > best_lin_v) {
             best_lin_v = v;
             best_lin_t = t;
@@ -1270,7 +1294,7 @@ DraftPolicy::TreePick DraftPolicy::choose_tree(const float* draft_p, const float
             const int t1 = 1 + na + 1;
             if (t1 <= max_t_ && allowed(t1)) {
                 const double e_tree = e_a[na] + b_ev;
-                const double c1 = std::max(1e-3, cost_ms(t1));
+                const double c1 = std::max(1e-3, live_eff_cost_ms(t1));
                 const double v_tree = score(e_tree, c1) - (rr ? margin * rop * c1 : 0.0);
                 if (v_tree > best_tree_v) {
                     best_tree_v = v_tree;
@@ -1291,7 +1315,7 @@ DraftPolicy::TreePick DraftPolicy::choose_tree(const float* draft_p, const float
                         mult += p_cont;
                     }
                     const double e_opt = e_a[na] + b_ev * mult;
-                    const double c_opt = std::max(1e-3, cost_ms(tb)) + branch_draft_ms();
+                    const double c_opt = std::max(1e-3, live_eff_cost_ms(tb)) + branch_draft_ms();
                     const double v_opt = score(e_opt, c_opt) - (rr ? margin * rop * c_opt : 0.0);
                     best_opt_v = std::max(best_opt_v, v_opt);
                 }
@@ -1300,7 +1324,7 @@ DraftPolicy::TreePick DraftPolicy::choose_tree(const float* draft_p, const float
     }
 
     if (best_tree_v > req_lin_v) {
-        const double denom = rr ? std::max(0.1, rop * cost_ms(res.T)) : best_lin_v;
+        const double denom = rr ? std::max(0.1, rop * live_eff_cost_ms(res.T)) : best_lin_v;
         res.gain = (best_tree_v - best_lin_v) / denom;
     } else {
         res.fork = 0;
@@ -1333,7 +1357,7 @@ int DraftPolicy::choose_tree_b_len(int parent, int n_a, float p_a, float p_b0,
     for (int i = 0; i < parent; ++i) surv_p *= draft_rate((double) draft_p[i], i);
     const double miss_p = surv_p * (1.0 - draft_rate((double) p_a, parent));
     const double b_ev = miss_p * tree_b_rate((double) p_a, (double) p_b0);
-    double best_v = score(e_a + b_ev, cost_ms(1 + n_a + 1));
+    double best_v = score(e_a + b_ev, live_eff_cost_ms(1 + n_a + 1));
     int best_b = 1;
     double cont = 1.0, mult = 1.0;
     for (int j = 0; b_p && j < n_bp; ++j) {
@@ -1343,7 +1367,7 @@ int DraftPolicy::choose_tree_b_len(int parent, int n_a, float p_a, float p_b0,
         cont *= draft_rate((double) b_p[j], parent + 1 + j);
         mult += cont;
         if (!allowed(t)) continue;
-        const double v = score(e_a + b_ev * mult, cost_ms(t));
+        const double v = score(e_a + b_ev * mult, live_eff_cost_ms(t));
         if (v > best_v) {
             best_v = v;
             best_b = nb;
