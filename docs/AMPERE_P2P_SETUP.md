@@ -212,6 +212,8 @@ strata serve: STRATA_TP2=1 ready: CUDA0 (...) + CUDA1 (...) = ~10,000+ total res
   删除旧的 `draft-costs.json` 让引擎重新校准窗口延迟（`v1.9.1+` 已按 `|loopT=N` 自动区分 `T=1` 与 `T=2` 表项）。
 - **已开启 32 GiB ReBAR 时出现 P2P 全零或 `remoteWMBoxLocalAddr` 报错？**
   在 `595.99.02` 驱动下，若已扩容至 `32 GiB` BAR1，请勿设置 `RMForceStaticBar1=0`（改用原生 Static BAR1 模式即可稳定 P2P）。
+- **开源内核模块（GSP）+ `--kv-resident` 超长上下文流式搬运时出现无 AER 的 `Xid 79 (GPU has fallen off the bus)`？**
+  在高并发 Copy Engine 双向 DMA（如 PCIe 3.0 / 32 GiB ReBAR / 615.x 开源驱动 + `dynbar1-p2p`）下，`kv_unstage_to_host` 的 D2H Copy Engine DMA 可能与 H2D/P2P 叠加触发 GSP-RM 掉卡。设置 **`STRATA_KV_HOST_DMA=0`**（改由 kernel 直接写入 mapped host RAM）即可彻底规避，实测 400K+ 上下文 0 Xid 且吞吐几乎无损（参见 Issue #6）。
 - **`insmod nvidia.ko` 报 `Unknown symbol ecc_*`？**
   先执行 `sudo modprobe ecc ecdh_generic`。
 - **`rmmod nvidia` 报 `Module nvidia is in use`？**
@@ -222,3 +224,4 @@ strata serve: STRATA_TP2=1 ready: CUDA0 (...) + CUDA1 (...) = ~10,000+ total res
   - `STRATA_DF2_PROB_SAMPLE=0`：关闭 DFlash2 图内概率拒收采样
   - `STRATA_LOOP_PROF_WEIGHT=0`：关闭 `v1.9.1` Looped `16..31` 层 `T` 加权专家重排
   - `STRATA_LOOP_FP16=1`：实验性 FP16 LoRA 权重（默认 `0`，严守原生 FP32 无损）
+  - `STRATA_KV_HOST_DMA=0`：`--kv-resident` 场景关闭 prefill Copy Engine D2H DMA，规避开源驱动/GSP 超长上下文 `Xid 79` 掉总线
