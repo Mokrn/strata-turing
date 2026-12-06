@@ -5043,6 +5043,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
         };
+        // Async zero-sync tail route capture for stream_all chunks (unlocks STRATA_PREFILL_PREWARM on 4K-128K prompts).
+        const int64_t sr_t = (on_routes && stream_all && m.tp_rank == 0 && T > 0) ? std::min<int64_t>(T, 1024) : 0;
+        const int64_t sr_n = sr_t * K;
+        std::vector<int32_t> stream_routes_buf(sr_n > 0 ? (size_t) g.n_layers * (size_t) sr_n : 0);
+        std::vector<uint8_t> stream_routes_seen(sr_n > 0 ? (size_t) g.n_layers : 0, 0);
         for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
             const strata::kernels::LoopStep& stp = loop_plan[sidx];
             const int64_t l = stp.layer;
@@ -5870,6 +5875,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
+                        if (sr_n > 0 && l >= 0 && l < g.n_layers) {
+                            if (cudaMemcpyAsync(stream_routes_buf.data() + (size_t) l * (size_t) sr_n,
+                                                m.ids + (T - sr_t) * K, (size_t) sr_n * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs) == cudaSuccess) {
+                                stream_routes_seen[(size_t) l] = 1;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
                         if (m.tp != nullptr)
                             mask_unowned_ids(m.ids, T * K, m.tp_own_dev + (size_t) l * (size_t) m.g->n_expert,
                                              (int) m.g->n_expert, m.cs);
@@ -7987,6 +8001,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
 #endif
+        if (sr_n > 0 && on_routes) {
+            if (cudaStreamSynchronize(m.cs) == cudaSuccess) {
+                for (int64_t rl = 0; rl < g.n_layers; ++rl) {
+                    if (stream_routes_seen[(size_t) rl]) {
+                        on_routes(rl, stream_routes_buf.data() + (size_t) rl * (size_t) sr_n, sr_n);
+                    }
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         if (m.tp_rank == 0 && (on_chunk || on_stage_chunk)) {
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

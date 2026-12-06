@@ -113,6 +113,8 @@ private:
     float* d_p2p_mtp_logits_[2] = {nullptr, nullptr};
     int32_t* d_p2p_hist_[2] = {nullptr, nullptr};
     uint32_t qsa_pf_step_[2][2] = {{0, 0}, {0, 0}};
+    size_t qsa_pf_slot_bytes_ = 65536u;
+    int qsa_pf_ring_slots_ = 8;
     uint32_t logits_step_ = 0;
     uint32_t swap_step_ = 0;
     int64_t p2p_pipe_elems_ = kP2pPipeElems;

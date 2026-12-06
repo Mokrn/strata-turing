@@ -556,6 +556,8 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
                 "draft_accept_pct": round(100.0 * d_acc / d_off, 1) if d_off > 0 else 0.0,
                 "expert_hit_pct": None,
                 "pcie_offload_pct": None,
+                "combined_vram_hit_pct": None,
+                "cpu_cold_miss_pct": None,
                 "kv_hit_pct": None,
                 "suffix_windows": 0,
                 "suffix_ok": 0,
@@ -580,8 +582,19 @@ def _parse_engine_log(log_path: str | None) -> dict[str, Any]:
             continue
         m = _RE_EXPERT.search(ln)
         if m:
-            cur["expert_hit_pct"] = round(float(m.group(1)), 1)
-            cur["pcie_offload_pct"] = round(float(m.group(4)), 1) if m.group(4) else 0.0
+            g0_pct = round(float(m.group(1)), 1)
+            off_pct = round(float(m.group(4)), 1) if m.group(4) else 0.0
+            cur["expert_hit_pct"] = g0_pct
+            cur["pcie_offload_pct"] = off_pct
+            # Under TP=2 (--pcie-frac 0), off_pct is GPU1 VRAM share of all routed experts, and
+            # g0_pct is GPU0/(GPU0+CPU), so true dual-GPU VRAM hit rate = off + g0*(1-off).
+            if v2_p2p["enabled"]:
+                comb = min(100.0, max(0.0, off_pct + g0_pct * (100.0 - off_pct) / 100.0))
+                cur["combined_vram_hit_pct"] = round(comb, 1)
+                cur["cpu_cold_miss_pct"] = round(max(0.0, 100.0 - comb), 1)
+            else:
+                cur["combined_vram_hit_pct"] = g0_pct
+                cur["cpu_cold_miss_pct"] = round(max(0.0, 100.0 - g0_pct), 1)
             continue
         m = _RE_KV.search(ln)
         if m:

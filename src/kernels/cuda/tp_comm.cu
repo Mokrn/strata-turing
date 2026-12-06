@@ -1511,6 +1511,8 @@ void TpComm::release() {
     bar1_mib_[0] = 0;
     bar1_mib_[1] = 0;
     vmm_pipe_mib_ = 0;
+    qsa_pf_slot_bytes_ = 65536u;
+    qsa_pf_ring_slots_ = 8;
 }
 
 bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
@@ -1533,8 +1535,9 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
         }
         if (want && can01 != 0 && can10 != 0) {
             // STRATA_TP_BIG_BAR1: default auto (keeps 22 MiB slab so 256 MiB BAR1 hosts are untouched);
-            // =1 enables 64 MiB default VMM pipe when both GPUs expose >= 16384 MiB BAR1 (32 GiB ReBAR);
-            // =2 forces 64 MiB default regardless of sysfs detection (overridden by STRATA_TP_VMM_PIPE_MB).
+            // =1 enables 72 MiB default VMM pipe (14745 tok one-shot fused BF16 AR, covering 13824 prefill chunks)
+            //    + dedicated 4 x 2 MiB disjoint QSA prefill P2P ring when both GPUs expose >= 16384 MiB BAR1 (32 GiB ReBAR);
+            // =2 forces Big-BAR1 defaults regardless of sysfs detection (pipe overridable via STRATA_TP_VMM_PIPE_MB).
             const size_t min_bar1_mib = bar1_mib_[0] < bar1_mib_[1] ? bar1_mib_[0] : bar1_mib_[1];
             const char* bb_env = std::getenv("STRATA_TP_BIG_BAR1");
             int big_bar1_mode = 0;
@@ -1544,18 +1547,19 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
             const bool use_big_bar1 = (big_bar1_mode >= 2) || (big_bar1_mode == 1 && min_bar1_mib >= 16384u);
             const char* pm_env = std::getenv("STRATA_TP_VMM_PIPE_MB");
             const bool pm_explicit = (pm_env != nullptr && pm_env[0] != '\0');
-            int pipe_mb = pm_explicit ? std::atoi(pm_env) : (use_big_bar1 ? 64 : 22);
+            int pipe_mb = pm_explicit ? std::atoi(pm_env) : (use_big_bar1 ? 72 : 22);
             const int max_pipe_mb = use_big_bar1 ? 256 : 96;
             if (pipe_mb < 16) pipe_mb = 16;
             if (pipe_mb > max_pipe_mb) pipe_mb = max_pipe_mb;
             p2p_pipe_elems_ = ((int64_t) pipe_mb << 20) / (int64_t) sizeof(uint16_t);
             const size_t dec_bytes = kRingSlots * kP2pDecSlotFloats * sizeof(float);
             size_t pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
-            size_t slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10);
+            size_t qsa_pf_big_bytes = use_big_bar1 ? (8u << 20) : 0u;   // 4 x 2 MiB disjoint QSA prefill ring
+            size_t slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10) + qsa_pf_big_bytes;
             bool alloc_ok = false;
 
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-            // Preferred path: CUDA Driver VMM selective peer BAR1 mapping (~48-132 MiB per GPU).
+            // Preferred path: CUDA Driver VMM selective peer BAR1 mapping (~48-180 MiB per GPU).
             // Never calls process-wide cudaDeviceEnablePeerAccess, so model weights/KV consume 0 bytes of BAR1
             // (works natively on 256 MiB BAR1 dynamic-P2P cards as well as 32 GiB ReBAR / NVLink).
             const char* vmm_env = std::getenv("STRATA_TP_AR_P2P_VMM");
@@ -1573,12 +1577,15 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                     pipe_mb = 22;
                     p2p_pipe_elems_ = ((int64_t) pipe_mb << 20) / (int64_t) sizeof(uint16_t);
                     pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
+                    qsa_pf_big_bytes = 0u;
                     slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10);
                     vmm_ok =
                         vmm_alloc_peer_slab(dev_[0], dev_[1], slab_bytes, vmm_base_[0], vmm_handle_[0], vmm_bytes_[0]) &&
                         vmm_alloc_peer_slab(dev_[1], dev_[0], slab_bytes, vmm_base_[1], vmm_handle_[1], vmm_bytes_[1]);
                 }
                 if (vmm_ok) {
+                    qsa_pf_slot_bytes_ = qsa_pf_big_bytes ? (2u << 20) : 65536u;
+                    qsa_pf_ring_slots_ = qsa_pf_big_bytes ? 4 : 8;
                     for (int r = 0; r < 2; ++r) {
                         uint8_t* base = reinterpret_cast<uint8_t*>(vmm_base_[r]);
                         d_dec_buf_[r] = reinterpret_cast<float*>(base);
@@ -1600,7 +1607,9 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                         d_p2p_mtp_xq_[r] = reinterpret_cast<uint8_t*>(tail + 20480u);         // 4 KiB room for MTP q8_1 row P2P
                         d_p2p_hist_[r] = reinterpret_cast<int32_t*>(tail + 24576u);           // 40 KiB room for fallback hist P2P
                         d_p2p_qsa_sel_[r] = reinterpret_cast<int32_t*>(tail + 65536u);        // 8 x 128 KiB = 1 MiB inside 2 MiB VMM tail
-                        d_p2p_qsa_pf_sel_[r] = reinterpret_cast<int32_t*>(tail + 1114112u);   // 8 x 64 KiB = 512 KiB disjoint prefill ring
+                        d_p2p_qsa_pf_sel_[r] = qsa_pf_big_bytes
+                            ? reinterpret_cast<int32_t*>(tail + (2048u << 10))                // 4 x 4 MiB = 16 MiB disjoint Big-BAR1 ring
+                            : reinterpret_cast<int32_t*>(tail + 1114112u);                    // 8 x 64 KiB = 512 KiB compact ring
                         d_p2p_mtp_logits_[r] = reinterpret_cast<float*>(tail + 1638400u);     // 416 KiB room for MTP coupled logits P2P
                         d_p2p_df2_buf_[r] = reinterpret_cast<void*>(tail + 2064384u);         // Dedicated 32 KiB room for DFlash2 TP2 P2P (isolated from prefill d_p2p_tx_)
                     }
@@ -1705,6 +1714,8 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                 }
             } else {
                 vmm_pipe_mib_ = 0;
+    qsa_pf_slot_bytes_ = 65536u;
+    qsa_pf_ring_slots_ = 8;
                 (void) cudaGetLastError();
                 if (p2p_vmm_) {
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -2352,22 +2363,22 @@ void TpComm::p2p_recv_qsa_sel_dec(int32_t* dst, int slot, int src_off_ints, int 
 
 void TpComm::p2p_push_qsa_sel_pf(const int32_t* src, int64_t n_ints, int rank, void* stream) {
     if (!p2p_qsa_ready() || d_p2p_qsa_pf_sel_[0] == nullptr || src == nullptr || n_ints <= 0) return;
-    constexpr int kPfRingSlots = 8;
-    constexpr size_t kPfSlotBytes = 65536u;   // 64 KiB x 8 = 512 KiB dedicated disjoint ring inside 2 MiB VMM tail
-    constexpr int64_t kPfSlotInts = (int64_t) (kPfSlotBytes / sizeof(int32_t));
+    const int ring_slots = qsa_pf_ring_slots_;
+    const size_t slot_bytes = qsa_pf_slot_bytes_;
+    const int64_t slot_ints = (int64_t) (slot_bytes / sizeof(int32_t));
     const int peer = 1 - rank;
     const cudaStream_t cs = (cudaStream_t) stream;
-    for (int64_t off = 0; off < n_ints; off += kPfSlotInts) {
-        const int64_t chunk = (n_ints - off < kPfSlotInts) ? (n_ints - off) : kPfSlotInts;
+    for (int64_t off = 0; off < n_ints; off += slot_ints) {
+        const int64_t chunk = (n_ints - off < slot_ints) ? (n_ints - off) : slot_ints;
         const uint32_t step = ++qsa_pf_step_[rank][rank];
-        if (step > (uint32_t) kPfRingSlots) {
-            tp_wait_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[rank], step - (uint32_t) kPfRingSlots);
+        if (step > (uint32_t) ring_slots) {
+            tp_wait_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[rank], step - (uint32_t) ring_slots);
         }
         uint8_t* peer_slot = reinterpret_cast<uint8_t*>(d_p2p_qsa_pf_sel_[peer]) +
-                             (size_t) ((step - 1u) & (kPfRingSlots - 1u)) * kPfSlotBytes;
+                             (size_t) ((step - 1u) & (uint32_t) (ring_slots - 1)) * slot_bytes;
         const size_t nbytes = (size_t) chunk * sizeof(int32_t);
         const size_t n16 = (nbytes + 15u) >> 4;
-        const int blocks = (int) ((n16 + 255u) / 256u < 256u ? (n16 + 255u) / 256u : 256u);
+        const int blocks = (int) ((n16 + 255u) / 256u < 512u ? (n16 + 255u) / 256u : 512u);
         tp_push_bytes_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
             reinterpret_cast<const uint8_t*>(src + off), peer_slot, nbytes);
         tp_signal_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_rdy_[peer], step);
@@ -2376,20 +2387,20 @@ void TpComm::p2p_push_qsa_sel_pf(const int32_t* src, int64_t n_ints, int rank, v
 
 void TpComm::p2p_recv_qsa_sel_pf(int32_t* dst, int64_t n_ints, int rank, void* stream) {
     if (!p2p_qsa_ready() || d_p2p_qsa_pf_sel_[0] == nullptr || dst == nullptr || n_ints <= 0) return;
-    constexpr int kPfRingSlots = 8;
-    constexpr size_t kPfSlotBytes = 65536u;
-    constexpr int64_t kPfSlotInts = (int64_t) (kPfSlotBytes / sizeof(int32_t));
+    const int ring_slots = qsa_pf_ring_slots_;
+    const size_t slot_bytes = qsa_pf_slot_bytes_;
+    const int64_t slot_ints = (int64_t) (slot_bytes / sizeof(int32_t));
     const int peer = 1 - rank;
     const cudaStream_t cs = (cudaStream_t) stream;
-    for (int64_t off = 0; off < n_ints; off += kPfSlotInts) {
-        const int64_t chunk = (n_ints - off < kPfSlotInts) ? (n_ints - off) : kPfSlotInts;
+    for (int64_t off = 0; off < n_ints; off += slot_ints) {
+        const int64_t chunk = (n_ints - off < slot_ints) ? (n_ints - off) : slot_ints;
         const uint32_t step = ++qsa_pf_step_[rank][peer];
         tp_wait_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_rdy_[rank], step);
         const int32_t* my_slot = reinterpret_cast<const int32_t*>(
             reinterpret_cast<const uint8_t*>(d_p2p_qsa_pf_sel_[rank]) +
-            (size_t) ((step - 1u) & (kPfRingSlots - 1u)) * kPfSlotBytes);
+            (size_t) ((step - 1u) & (uint32_t) (ring_slots - 1)) * slot_bytes);
         const int64_t n4 = (chunk + 3) >> 2;
-        const int blocks = (int) ((n4 + 255) / 256 < 256 ? (n4 + 255) / 256 : 256);
+        const int blocks = (int) ((n4 + 255) / 256 < 512 ? (n4 + 255) / 256 : 512);
         tp_copy_i32_from_vmm_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(my_slot, dst + off, chunk);
         tp_signal_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[peer], step);
     }

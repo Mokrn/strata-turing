@@ -241,15 +241,17 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
-        if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
-            while (*wait_flag < wait_value) strata_spin_pause();
-            __threadfence_system();
-        }
         int h = 0;
         const int c = *count;
         if (c >= (int) gridDim.x) h = 1;
         else for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
         hit = h;
+        // Only CPU-miss CTAs (!h) and CTA 0 (preserves host h_ids_/h_x_ reuse fence on 0-miss layers)
+        // poll host *wait_flag over PCIe; the 80-88% GPU-hit CTAs avoid hammering the PCIe cacheline.
+        if (wait_flag != nullptr && (!h || row == 0)) {   // 143-amdk: the wait_flag_ge launch folded in
+            while (*wait_flag < wait_value) strata_spin_pause();
+            __threadfence_system();
+        }
     }
     __syncthreads();
     float4* d = dst + (int64_t) row * row4;
