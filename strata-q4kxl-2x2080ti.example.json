@@ -100,7 +100,11 @@
     "STRATA_POOL_WEIGHTED": "1",
     "STRATA_MTP_HEAD_TP2": "1",
     "STRATA_CKPT_POOL": "1",
-    "STRATA_CKPT_POOL_READY": "14"
+    "STRATA_CKPT_POOL_READY": "14",
+    "STRATA_IDX_FP16": "1",
+    "STRATA_TP_QSA_IDX_SPLIT": "1",
+    "STRATA_SPEC_LIVE_COST": "1",
+    "STRATA_ADAPT_IDLE_SWAPS": "256"
   },
   "gpu": [0, 1],
   "gpus_asked": true,

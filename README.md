@@ -9,15 +9,14 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-`strata-turing` is a Turing (`sm_75`) optimization fork built on top of [zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere) and upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.60.1`). While `strata-ampere` targets Ampere (`sm_86`) GPUs over non-P2P PCIe, this fork rewrites the critical CUDA microkernels, Tensor Core paths, NVLink P2P collective communication, and AVX-512BW host expert pool across **9 optimization waves (Wave 1–9)** for dual **RTX 2080 Ti 22GB** GPUs linked by **NVLink (`NV2`)**.
+`strata-turing` is a Turing (`sm_75`) optimization fork built on top of [zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere) and upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.60.1`). While `strata-ampere` targets Ampere (`sm_86`) GPUs over non-P2P PCIe, this fork rewrites the critical CUDA microkernels, Tensor Core paths, NVLink P2P collective communication, and AVX-512BW host expert pool across **11 optimization waves (Wave 1–11)** for dual **RTX 2080 Ti 22GB** GPUs linked by **NVLink (`NV2`)**.
 
-On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, MTP `--spec 6`, Engram PLE `--ple-io direct`, zero dropped routed experts `STRATA_ROUTE_TAIL_SKIP=0`), **Wave 9 (`9031c97`)** achieves on 2× RTX 2080 Ti 22GB (200W cap):
-- **111.8 tok/s** median short-chat decode (peak **151.1 tok/s**, TTFT **0.26 s**)
-- **107.6 tok/s** median multi-turn agent decode (70.2% prefix cache hit)
-- **2,360.0 tok/s** median 32K fresh prefill (TTFT **13.62 s**)
-- **101.9 tok/s** aggregate 4-client burst throughput
-- **100K-context production workloads**: **2,158–2,248 tok/s** fresh prefill and **106–124 tok/s** decode at 90K–104K context.
-- **vs official Strata production telemetry on this same machine & model**: **+37.7%** short-chat decode, **+38.8%** agent decode, **+76–189%** fresh prefill (Benchmark Results §1).
+On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, MTP `--spec 6`, Engram PLE `--ple-io direct`, zero dropped routed experts `STRATA_ROUTE_TAIL_SKIP=0`, **11,051 resident hot experts** across both GPUs), **Wave 11 (`b2a1ff0`)** achieves on 2× RTX 2080 Ti 22GB (200W cap):
+- **138.9 tok/s** median short-chat decode (peak **199.6 tok/s**, TTFT **0.24 s**)
+- **113.8 tok/s** median multi-turn agent decode (peak **134.0 tok/s**, 70.2% prefix cache hit)
+- **2,389.3 tok/s** median 32K fresh prefill (TTFT **13.46 s**)
+- **100K-context production workloads**: **2,158–2,248 tok/s** fresh prefill and **106–124 tok/s** decode at 90K–104K context (Wave 9 telemetry §2).
+- **vs official Strata production telemetry on this same machine & model**: **+71.1%** short-chat decode, **+46.8%** agent decode, **+79–195%** fresh prefill (Benchmark Results §1).
 
 ---
 
@@ -35,31 +34,29 @@ On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, 
 
 ## Benchmark Results
 
-### 1. Wave 9 vs Official Strata (same machine, same model)
+### 1. Wave 11 vs Official Strata (same machine, same model)
 
-**Wave 9 column**: standard suite (`tools/strata_bench.py --clients 4 --long`) on `Qwen3.8-Flash-Next-UD-Q4_K_XL` (temperature `0`, thinking off, 3 runs per test, median with min–max range).
+**Wave 11 column**: standard suite (`tools/strata_bench.py --clients 4 --long`) on `Qwen3.8-Flash-Next-UD-Q4_K_XL` (temperature `0`, thinking off, 3 runs per test, median with min–max range).
 **Official column**: production telemetry from the official Strata engine's own serve log on this same z4g4 — protocol and caveats in footnote †.
 
-| Metric | Official Strata † (production telemetry) | Wave 9 (`9031c97`) | Wave 9 Range | Delta |
+| Metric | Official Strata † (production telemetry) | Wave 11 (`b2a1ff0`) | Wave 11 Range | Delta |
 | --- | ---: | ---: | --- | ---: |
-| **Chat Decode** | 81.2 tok/s (n=396) | **111.80 tok/s** | 71.50 – 151.10 | **+37.7%** |
-| **Chat TTFT** | — | **0.26 s** | 0.23 – 0.39 s | — |
-| **4K Fresh Prefill** | 704 tok/s (n=366, 3–6K) | **2,036.70 tok/s** | 1,861.8 – 2,113.5 | **+189.3%** |
-| **4K TTFT** | — | **2.00 s** | 1.93 – 2.19 s | — |
-| **16K Fresh Prefill** | 1,256 tok/s (n=152, 12–20K) | **2,325.60 tok/s** | 2,315.7 – 2,366.1 | **+85.2%** |
-| **16K TTFT** | — | **6.95 s** | 6.83 – 6.98 s | — |
-| **32K Fresh Prefill** | 1,338 tok/s (n=61, 28–40K) | **2,360.00 tok/s** | 2,349.1 – 2,373.4 | **+76.4%** |
-| **32K TTFT** | — | **13.62 s** | 13.55 – 13.69 s | — |
-| **Agent 5-Turn Decode** | 77.5 tok/s (n=961, 1–60K ctx) | **107.60 tok/s** | 68.80 – 131.40 | **+38.8%** |
-| **Agent Cache Hit** | — ‡ | **70.17%** | 68.76% – 70.27% | — |
-| **Agent TTFT (median)** | — | **2.29 s** | 1.50 – 70.47 s* | — |
-| **4-Client Burst Total** | — | **101.89 tok/s** | 68.69 – 106.83 | — |
+| **Chat Decode** | 81.2 tok/s (n=396) | **138.90 tok/s** | 77.00 – **199.60** | **+71.1%** |
+| **Chat TTFT** | — | **0.24 s** | 0.22 – 0.30 s | — |
+| **4K Fresh Prefill** | 704 tok/s (n=366, 3–6K) | **2,078.50 tok/s** | 1,851.7 – 2,095.3 | **+195.2%** |
+| **4K TTFT** | — | **1.96 s** | 1.95 – 2.20 s | — |
+| **16K Fresh Prefill** | 1,256 tok/s (n=152, 12–20K) | **2,343.90 tok/s** | 2,328.8 – **2,394.6** | **+86.6%** |
+| **16K TTFT** | — | **6.89 s** | 6.75 – 6.94 s | — |
+| **32K Fresh Prefill** | 1,338 tok/s (n=61, 28–40K) | **2,389.30 tok/s** | 2,360.0 – **2,391.9** | **+78.6%** |
+| **32K TTFT** | — | **13.46 s** | 13.44 – 13.63 s | — |
+| **Agent 5-Turn Decode** | 77.5 tok/s (n=961, 1–60K ctx) | **113.80 tok/s** | 85.80 – **134.00** | **+46.8%** |
+| **Agent Cache Hit** | — ‡ | **70.15%** | 70.10% – 70.20% | — |
+| **Agent TTFT (median)** | — | **2.18 s** | 1.45 – 2.82 s | — |
+| **4-Client Burst Total** | — | **89.57 tok/s** | 69.73 – 101.35 | — |
 | **Long-Context Fresh Prefill (60–135K)** | 1,540 tok/s (n=439) | **2,158 – 2,248 tok/s** | 90K–104K telemetry (§2) | **+40 – 46%** |
 | **Long-Context Decode (ctx ≥ 60K)** | 74.0 tok/s (n=9,145) | **87.7 – 124.4 tok/s** | 90K–104K telemetry (§2) | **+19 – 68%** |
 
-*\*Note: 3 individual agent turns hit external-request queueing spikes (48–70 s) on the single-slot live server; median TTFT remains 2.29 s.*
-
-† *Official column: ~4 weeks (2026-10-30 → 2026-11-28, up to the fork cutover) of production telemetry from the official Strata engine's own serve log (`/data/strata/strata-q4kxl.log`) on the **same machine**, same `Qwen3.8-Flash-Next-UD-Q4_K_XL` model, official recommended dual-GPU config (`--layer-split 26`, `--spec 4`, FP8 PLE). Medians over all real traffic per context band (n = sample count), engine self-timed — same tok/s basis as the Wave 9 suite, but mixed production traffic rather than a controlled suite run. TTFT and burst rows: no official same-protocol data (HTTP overhead sits outside the engine log).*
+† *Official column: ~4 weeks (2026-10-30 → 2026-11-28, up to the fork cutover) of production telemetry from the official Strata engine's own serve log (`/data/strata/strata-q4kxl.log`) on the **same machine**, same `Qwen3.8-Flash-Next-UD-Q4_K_XL` model, official recommended dual-GPU config (`--layer-split 26`, `--spec 4`, FP8 PLE). Medians over all real traffic per context band (n = sample count), engine self-timed — same tok/s basis as the Wave 11 suite, but mixed production traffic rather than a controlled suite run. TTFT and burst rows: no official same-protocol data (HTTP overhead sits outside the engine log).*
 
 ‡ *No official same-protocol cache-hit figure; the official-era hit rate on mixed production traffic ran 82–93% (long reused system prompts) — different basis, not directly comparable to the fresh-tagged suite.*
 
@@ -77,9 +74,9 @@ On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, 
 
 ---
 
-## Key Technical Optimizations (Wave 1 – Wave 9)
+## Key Technical Optimizations (Wave 1 – Wave 11)
 
-Turing (`sm_75`) lacks Ampere's native BF16 Tensor Cores and `cp.async`, but offers strong FP16/INT8 Tensor Cores and NVLink P2P on 2080 Ti. The 9 optimization waves systematically unlock this hardware:
+Turing (`sm_75`) lacks Ampere's native BF16 Tensor Cores and `cp.async`, but offers strong FP16/INT8 Tensor Cores and NVLink P2P on 2080 Ti. The 11 optimization waves systematically unlock this hardware:
 
 ### 1. Turing (`sm_75`) Tensor Core & CUDA Microkernels
 - **3×FP16 High-Precision Tensor Core Emulation**:
@@ -97,7 +94,10 @@ Turing (`sm_75`) lacks Ampere's native BF16 Tensor Cores and `cp.async`, but off
 ### 2. NVLink P2P `TP=2 + EP=2` Collective & Load Balancing
 - **NVLink Push + VRAM-Flag FP16 AllReduce (Wave 1)**: Replaces PCIe host-ring polling with direct NVLink P2P push and VRAM synchronization flags (`STRATA_TP_AR_P2P=1`, `STRATA_TP_AR_VRAM_FLAG=1`, `STRATA_TP_AR_MODE=fp16`, `STRATA_TP_AR_DECODE=fp16`).
 - **Asymmetric TP2 Prefill Balancing (Wave 2/3)**: Tuned per-rank and per-chunk `stream_all` split (`STRATA_TP2_PF_R0_PCT=67`, `STRATA_TP2_PF_STREAM_R0_PCT=53`) to eliminate rank imbalance during long prefills.
-- **Full TP2 Feature Parity (Wave 4/6/7/9)**:
+- **Full TP2 Feature Parity (Wave 4/6/7/9/10/11)**:
+  - **NVLink P2P 6+6 QSA Indexer Split (`STRATA_TP_QSA_IDX_SPLIT=1`, Wave 10B)**: Splits the 12 QSA Indexer layers 6+6 across CUDA0/CUDA1 over native NVLink P2P (pushing top-k `sel_` directly, no ReBAR VMM needed), halving QSA Indexer compute per GPU and expanding resident hot experts to **11,051**.
+  - **Zero-PCIe NVLink P2P Logits Gather (`STRATA_TP_HEAD_P2P=1`, Wave 11)**: Replaces 2× synchronous D2H + 1× H2D host-bounce logits gather with direct NVLink P2P push into GPU0's idle decode buffer (`p2p_gather_logits_rank0`).
+  - **Prefill Prewarm & Adaptive Spec/Cache (Wave 10A)**: Fixed `STRATA_IDX_FP16` conversation snapshot prefix sizing, unlocked `STRATA_PREFILL_PREWARM=1` for 4K–128K `stream_all` chunks, and added live spec-cost EMA (`STRATA_SPEC_LIVE_COST=1`) + idle post-turn hot-expert rebalance (`STRATA_ADAPT_IDLE_SWAPS=256`).
   - **TP2 Native Q5_K MTP Head (`STRATA_MTP_HEAD_TP2=1`, Wave 7)**: **2.0× faster** speculative draft head.
   - **TP2 Park & Checkpoint Pool (`STRATA_CKPT_POOL=1`, `STRATA_CKPT_POOL_READY=14`, Wave 6/7)**: **2.4× faster** conversation park/restore.
   - **Verifier & VMM Fixes (Wave 9)**: Trimmed verifier `staging_` overhead and fixed multi-GPU VMM active-device context restoration.
@@ -125,7 +125,10 @@ Turing (`sm_75`) lacks Ampere's native BF16 Tensor Cores and `cp.async`, but off
 | Wave 6 | `2394fad` | Zero-spill 1-row Q4_K/Q5_1 AVX-512BW, work-weighted CPU pool, Park fix |
 | Wave 7 | `366077d` | SM75 QSA INT8 TC split-attn (2.9–6.8×), TP2 native Q5_K MTP head (2×), TP2 Park `ckpt_pool` (2.4×) |
 | Wave 8 | `3c48506` | SM75 5–8 column interleaved MMVQ table (`kIlRows58_75`) |
-| Wave 9 | `9031c97` | Port `STRATA_IDX_FP16` (+SM75 TC), Verifier `staging_` trim, CPU `POOL_DEP` + L1 `h-quant` + `PAR_DEP_ACTQ`, VMM active-device fix |
+| Wave 9 | `a9adaef` | Port `STRATA_IDX_FP16` (+SM75 TC), Verifier `staging_` trim, CPU `POOL_DEP` + L1 `h-quant` + `PAR_DEP_ACTQ`, VMM active-device fix |
+| Wave 10A | `6b35ef3` | Fix `STRATA_IDX_FP16` snapshot sizing, `stream_all` async tail route prewarm, TP2 res1 check, live spec-cost EMA & idle rebalance |
+| Wave 10B | `75b0188` | Native NVLink P2P 6+6 QSA Indexer split (`STRATA_TP_QSA_IDX_SPLIT=1`, **11,051** resident hot experts) |
+| Wave 11 | `b2a1ff0` | Zero-PCIe NVLink P2P TP2 logits gather (`p2p_gather_logits_rank0`, **138.9 tok/s** median / **199.6 tok/s** peak chat decode) |
 
 ---
 
