@@ -1,7 +1,7 @@
-# strata-ampere
+# strata-turing
 
 <p align="center">
-  <b>High-throughput lossless TP=2 + EP=2 fork of <a href="https://github.com/Niko1221/Strata">Strata</a> tuned for Ampere (<code>sm_86</code>) dual-GPU MoE inference.</b>
+  <b>High-throughput lossless TP=2 + EP=2 fork of <a href="https://github.com/Niko1221/Strata">Strata</a> (based on <a href="https://github.com/zongxinqian/strata-ampere">strata-ampere</a>), engineered for Turing (<code>sm_75</code>) NVLink dual-GPU MoE inference.</b>
 </p>
 
 <p align="center">
@@ -9,109 +9,154 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-`strata-ampere` is a performance-focused fork of [Strata](https://github.com/Niko1221/Strata) (`0.1.60.1`) engineered to maximize **strictly lossless** greedy decode throughput on dual consumer Ampere GPUs (`sm_86`, e.g., 2× RTX 3080 20 GB over non-P2P PCIe Gen4 x16) paired with a multi-channel DDR4 host CPU expert pool.
+`strata-turing` is a Turing (`sm_75`) optimization fork built on top of [zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere) and upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.60.1`). While `strata-ampere` targets Ampere (`sm_86`) GPUs over non-P2P PCIe, this fork rewrites the critical CUDA microkernels, Tensor Core paths, NVLink P2P collective communication, and AVX-512BW host expert pool across **9 optimization waves (Wave 1–9)** for dual **RTX 2080 Ti 22GB** GPUs linked by **NVLink (`NV2`)**.
 
-On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (48 layers, 512 routed experts/layer, 256K context, `int8` KV cache with 32K resident in VRAM), `strata-ampere` achieves **159.68 tok/s** 6-workload median average decode (**+74.7%** over the baseline `91.42 tok/s`, **+43.8%** over the earlier TP=2 Surgery 5 milestone `111.02 tok/s`) with **zero quantization degradation**, **zero dropped routed experts** (`STRATA_ROUTE_TAIL_SKIP=0`), and **BF16** TP2 AllReduce precision.
-
----
-
-## Key Optimizations
-
-1. **Dual-GPU Non-P2P `TP=2 + EP=2` Architecture**
-   - Full-layer 50/50 Tensor Parallelism for attention/GDN/QSA/shared-MLP/LM-head plus non-overlapping 50/50 Expert Parallelism across both GPUs (`STRATA_TP2=1`) with TP=2 checkpoint/prefix-cache support (`--prompt-cache 6`).
-   - Duplex Copy-Engine DMA BF16 `TpComm` for prefill and low-latency ring-buffer mapped-host BF16 AllReduce for decode, with polling `__nanosleep(40)` removed from `ld.acquire.sys` loops (`src/kernels/cuda/tp_comm.cu`, saving ~80–91 us per 96× AllReduce).
-   - 50/50 even/odd pinned EP prefill split and balanced static expert sharding.
-
-2. **Ampere (`sm_86`) Dense & Expert CUDA Microkernels**
-   - **`Q8_0` / `Q4_0` `sm_86` kernels** (`src/kernels/cuda/q8_sm86_fast.cuh`, `src/kernels/cuda/q4_sm86.cuh`, `src/kernels/cuda/native_mmvq.cu`): tuned `RPB/TPR` tiles, `subwarp_kernel`, `row1_direct_kernel`, explicit `__launch_bounds__`, and `native_mmvq_pair` (`ncols >= 1`) support for `Q8_0`/`Q4_0`.
-   - **RTX 3080 (`sm_86`, 68 SMs) `kIlRows_86` table** (`src/kernels/cuda/native_mmvq.cu`): re-measured via `mmvq_il_parity --bench --emit-table` for `Q4_K`, `Q6_K`, `IQ4_XS`, and `Q3_K` (replacing legacy RTX A4000 cells; e.g., `Q4_K 6144x2560 T=2` `24.8 -> 16.0 us`).
-   - **36-layer GDN Split with Tree Support** (`src/kernels/cuda/verify_kernels.cu`): `gdn_step_split_kernel` extended with `bool TREE` (`tree_fork`/`tree_parent`) and enabled by default on `sm_86` (`STRATA_GDN_SPLIT=1`).
-   - **`S27` Native Grouped Experts** (`src/kernels/cuda/iq_kernels.cu`): `__ldg` read-only cache loads in `S27<13>::load` and `sm_86` defaults `gy_gu=16`, `gy_dn=16` (`gth=128`).
-
-3. **MTP TP=2 Speculative Drafting & Tree Verification**
-   - `--mtp-q4 all` compact Q4_0 draft head reallocation freeing ~130 MiB on GPU0 for additional resident experts.
-   - Vectorized `uint4` TP2 head publish/wait, fused `bump_round`, `(double)` warp-parallel `sumexp` reduction, fused `dvocab` mapping inside `mtp_tp2_merge_head`, and fused `k_proj + v_proj` via `native_mmvq_pair` (`src/core/mtp.cpp`, `src/kernels/cuda/verify_kernels.cu`).
-   - Calibrated `STRATA_SPEC_FIXED_TABLE=10.5,12.2,14.0,16.1,20.2,23.6`, `STRATA_SPEC_R_OP=0.130`, `STRATA_SPEC_NO_HICONF=0`, and `--spec-min-p 0.22` with `STRATA_TREE_FORK=1`.
-
-4. **CPU Expert Pool Alignment**
-   - `--pool-workers 15` pinned across 8 CCXs (`15 workers + 1 host` = 16 active threads) saturates 4-channel DDR4-3200 at ~77.8 GB/s without cross-CCX contention.
+On `Qwen3.8-Flash-Next-UD-Q4_K_XL` (256K context, 32K resident `int8` KV cache, MTP `--spec 6`, Engram PLE `--ple-io direct`, zero dropped routed experts `STRATA_ROUTE_TAIL_SKIP=0`), **Wave 9 (`9031c97`)** achieves on 2× RTX 2080 Ti 22GB (200W cap):
+- **111.8 tok/s** median short-chat decode (peak **151.1 tok/s**, TTFT **0.26 s**)
+- **107.6 tok/s** median multi-turn agent decode (70.2% prefix cache hit)
+- **2,360.0 tok/s** median 32K fresh prefill (TTFT **13.62 s**)
+- **101.9 tok/s** aggregate 4-client burst throughput
+- **100K-context production workloads**: **2,158–2,248 tok/s** fresh prefill and **106–124 tok/s** decode at 90K–104K context.
 
 ---
 
-## Verified Benchmark Results (`REPS=3`, Medians)
+## Reference Hardware
 
-**Testbed**: 2× RTX 3080 20 GB (`sm_86`, 320 W, non-P2P PCIe Gen4 x16, CUDA 13.1), AMD Threadripper 3960X (24c/48t, `performance` governor), 128 GB 4-ch DDR4-3200.  
-**Model**: `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`temperature=0`, `presence_penalty=0`, `enable_thinking=False`, `--kv int8 --kv-resident 32768`, `STRATA_ROUTE_TAIL_SKIP=0`, `STRATA_TP_AR_MODE=bf16`).
-
-| Workload | Baseline (11-20) | TP=2 Surgery 5 (11-21) | **`strata-ampere` Client (`srv_decode`)** | Peak (3-rep) | `e2e_out_tok_s` |
-|---|---:|---:|---:|---:|---:|
-| `ctx512` | 91.6 | 103.2 (`103.1`) | **155.2** (`154.9`) | **160.2** | 101.6 |
-| `ctx2048` | 97.2 | 118.5 (`118.3`) | **168.4** (`168.0`) | **171.7** | 87.9 |
-| `ctx8192` | 91.9 | 115.9 (`115.8`) | **169.1** (`168.7`) | **169.7** | 56.3 |
-| `ctx32768` | 101.1 | 111.6 (`111.4`) | **171.9** (`171.3`) | **176.4** | 25.9 (`3,407.1` srv prefill) |
-| `creative` | 77.4 | 93.1 (`93.0`) | **131.5** (`131.3`) | 135.3 | 114.0 |
-| `code` | 89.3 | 123.8 (`123.6`) | **162.0** (`161.5`) | 165.0* | 136.4 |
-| **6-Workload Mean** | **91.42** | **111.02** (`110.87`) | **`159.68 tok/s`** (`159.28`) | — | **`87.02 tok/s`** |
-
-> \*Single-run `code` peak of `189.1 tok/s` was also observed on the same binary with `STRATA_SPEC_R_OP=0.120`. In `bench.py`, `creative` runs interleaved immediately after `code`, lowering transient expert cache hit rate from `84.1%` to `78.4–79.1%`.
-
-### Accuracy & Parity Verification
-
-- **CUDA/CPU Parity Suite**: 19/19 core parity and microbench targets pass with `0` failures (`verify_parity`, `native_multi_parity`, `gdn_parity` default/`SPLIT=0`/`SPLIT=1`, `router_top10_parity`, `mmvq_il_parity`, `sampler_parity`, `gr_parity` default & `Q8_PACKED+HC_Q8+QFUSE_HC`, `native_expert_parity` `q4_K/q5_1` & `q5_K/q8_0`, `q8_gemv_bench`, `router_chain_bench`, `mmvf_rows_parity`, `spec_proposal_parity`, `spec_verify_parity`, `qsa_parity`, `shared_expert_parity`). In `fused_gr_bench`, production `Q8` and `Q8-PK` paths align (`rel rms mixed 0.0012–0.0016`), while 12 pre-existing legacy BF16 `apply 1` cases remain (`apply 0` bitwise equal).
-- **Long-Context Needle Test**: 3/3 exact hits at depth 0.5 (~150K chars / ~87K prompt tokens).
-- **VRAM Stability**: `0` `#2065` / `min_free` warnings across startup, `REPS=3` benchmark, sanity, greedy, and needle runs (`GPU0` post-bench free `536 MiB >= 512 MiB`).
+| Component | Configuration | Notes |
+| --- | --- | --- |
+| **Inference GPUs** | 2× NVIDIA RTX 2080 Ti **22GB** (`sm_75`, TU102) | **NVLink `NV2` P2P enabled**, 200W power cap, Persistence Mode ON, `gpu-unlock` 2.0.0 DKMS |
+| **Dedicated Vision GPU** | 1× NVIDIA Quadro K620 2GB (`sm_50`) | Optional; runs a separate `sm_50` build of `strata-vision` on `cuda_device: 2` with zero VRAM overhead on the 2080 Ti pair |
+| **CPU** | Intel Xeon W-2135 (6C/12T, **AVX-512BW**) | `--pool-cores 0,1,2,3,4,6,7,8,9,10` + `--host-core last` (core 11 isolated for host orchestration) |
+| **RAM** | 128 GiB DDR4 | **72 GiB static 2MB HugePages** (`hugepagesz=2M hugepages=36864`, `iommu=pt`) |
+| **Software** | Ubuntu 24.04 (Linux 6.8), Driver `580.196.07`, CUDA 12.8 | Built with `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75` |
 
 ---
 
-## Building (`sm_86`)
+## Benchmark Results
 
-Requires CUDA Toolkit 13.1 (or 12.x+ compatible with `sm_86`), CMake, Ninja, and a C++20 compiler.
+### 1. Standard Suite (`tools/strata_bench.py --clients 4 --long`)
 
+Measured on `Qwen3.8-Flash-Next-UD-Q4_K_XL` (temperature `0`, thinking off, 3 runs per test, median with min–max range):
+
+| Metric | Wave 3 (`98763c54`) | Wave 9 (`9031c97`) | Wave 9 Range | Delta |
+| --- | ---: | ---: | --- | ---: |
+| **Chat Decode** | 95.40 tok/s | **111.80 tok/s** | 71.50 – 151.10 | **+17.2%** |
+| **Chat TTFT** | 0.33 s | **0.26 s** | 0.23 – 0.39 s | **-22.2%** |
+| **4K Fresh Prefill** | 1,908.30 tok/s | **2,036.70 tok/s** | 1,861.8 – 2,113.5 | **+6.7%** |
+| **4K TTFT** | 2.13 s | **2.00 s** | 1.93 – 2.19 s | **-6.4%** |
+| **16K Fresh Prefill** | 2,219.90 tok/s | **2,325.60 tok/s** | 2,315.7 – 2,366.1 | **+4.8%** |
+| **16K TTFT** | 7.28 s | **6.95 s** | 6.83 – 6.98 s | **-4.5%** |
+| **32K Fresh Prefill** | 2,285.10 tok/s | **2,360.00 tok/s** | 2,349.1 – 2,373.4 | **+3.3%** |
+| **32K TTFT** | 14.10 s | **13.62 s** | 13.55 – 13.69 s | **-3.4%** |
+| **Agent 5-Turn Decode** | 90.10 tok/s | **107.60 tok/s** | 68.80 – 131.40 | **+19.4%** |
+| **Agent Cache Hit** | 70.12% | **70.17%** | 68.76% – 70.27% | +0.1% |
+| **Agent TTFT (median)** | 2.34 s | **2.29 s** | 1.50 – 70.47 s* | **-2.4%** |
+| **4-Client Burst Total** | 76.51 tok/s | **101.89 tok/s** | 68.69 – 106.83 | **+33.2%** |
+
+*\*Note: 3 individual agent turns hit external-request queueing spikes (48–70 s) on the single-slot live server; median TTFT remains 2.29 s.*
+
+### 2. Long-Context Production Telemetry (Wave 9, 50K–104K Context)
+
+| Total Context | Cached | Fresh Read | Prefill Speed | Generated | Decode Speed | MTP Draft Accepted |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 49,917 | 0 | 49,917 | **1,951.4 tok/s** (25.58 s) | 354 | **99.6 tok/s** | 258 / 351 |
+| 90,688 | 50,270 | 40,418 | **2,158.3 tok/s** (18.73 s) | 2,869 | **106.9 tok/s** | 1,740 / 2,811 |
+| 93,763 | 0 | 93,763 | **2,158.5 tok/s** (43.44 s) | 198 | **87.7 tok/s** | 146 / 223 |
+| 97,421 | 96,246 | 1,175 | 731.5 tok/s (1.61 s) | 1,800 | **124.4 tok/s** | 1,424 / 1,709 |
+| 99,271 | 16,384 | 82,887 | **2,248.1 tok/s** (36.87 s) | 779 | **111.2 tok/s** | 531 / 719 |
+| 100,075 | 100,049 | 26 | — (0.25 s) | 4,086 | **106.2 tok/s** | 2,443 / 4,067 |
+| 104,186 | 100,070 | 4,116 | 1,565.0 tok/s (2.63 s) | 1,625 | **107.8 tok/s** | 1,050 / 1,451 |
+
+---
+
+## Key Technical Optimizations (Wave 1 – Wave 9)
+
+Turing (`sm_75`) lacks Ampere's native BF16 Tensor Cores and `cp.async`, but offers strong FP16/INT8 Tensor Cores and NVLink P2P on 2080 Ti. The 9 optimization waves systematically unlock this hardware:
+
+### 1. Turing (`sm_75`) Tensor Core & CUDA Microkernels
+- **3×FP16 High-Precision Tensor Core Emulation**:
+  - **QSA Select (`STRATA_SELECT_SM75_TC=1`, Wave 3/4)**: 3×FP16 Tensor Core `qsa_select` delivering **9.0× speedup** with **0% top-k divergence**, gated at `nq >= 2`.
+  - **GDN Scan + Fused Out-Norm (`STRATA_GDN_TC=1`, Wave 5)**: Single-buffer 3×FP16 TC GDN scan fused with output normalization (**2.5× faster**).
+  - **FP16 QSA Indexer (`STRATA_IDX_FP16`, Wave 9)**: Ported FP16 indexer with SM75 Tensor Core support.
+- **INT8 Tensor Core Quantized Kernels**:
+  - **K256 Coalesced INT8 TC Q8 GEMV (`STRATA_Q8_FAST=1`, `STRATA_Q8_TC=1`, Wave 4/5)**: Coalesced INT8 TC GEMV (**1.35–2.56× faster**) plus `head_tp2` TC path for `C >= 3`.
+  - **QSA INT8 TC Split-Attention (`STRATA_QSA_SPLIT_ATTN=1`, Wave 7)**: SM75 INT8 TC split-attention (**2.9–6.8× faster**).
+- **K-Quant & Speculative Verification Microkernels**:
+  - **SM75 Expert V2K & 5–8 Column Interleaved MMVQ (`kIlRows58_75`, Wave 1/8)**: Tuned Turing small-batch verification matvec tables for `--spec 6` / lookup windows.
+  - **Direct Pointer-Table MMQ (`STRATA_MMQ_DIRECT=1`, `STRATA_MMQ_KQ=1`, Wave 2)**: Direct pointer-table K-quant MMQ inside `libstrata_kq.so`.
+  - **Kernel Fusion (Wave 1/5)**: Vectorized prefill Hyper-Connection (HC) and fused `DS4/D4 swiglu_quant` (`STRATA_PF_SWIGLU_QUANT=1`).
+
+### 2. NVLink P2P `TP=2 + EP=2` Collective & Load Balancing
+- **NVLink Push + VRAM-Flag FP16 AllReduce (Wave 1)**: Replaces PCIe host-ring polling with direct NVLink P2P push and VRAM synchronization flags (`STRATA_TP_AR_P2P=1`, `STRATA_TP_AR_VRAM_FLAG=1`, `STRATA_TP_AR_MODE=fp16`, `STRATA_TP_AR_DECODE=fp16`).
+- **Asymmetric TP2 Prefill Balancing (Wave 2/3)**: Tuned per-rank and per-chunk `stream_all` split (`STRATA_TP2_PF_R0_PCT=67`, `STRATA_TP2_PF_STREAM_R0_PCT=53`) to eliminate rank imbalance during long prefills.
+- **Full TP2 Feature Parity (Wave 4/6/7/9)**:
+  - **TP2 Native Q5_K MTP Head (`STRATA_MTP_HEAD_TP2=1`, Wave 7)**: **2.0× faster** speculative draft head.
+  - **TP2 Park & Checkpoint Pool (`STRATA_CKPT_POOL=1`, `STRATA_CKPT_POOL_READY=14`, Wave 6/7)**: **2.4× faster** conversation park/restore.
+  - **Verifier & VMM Fixes (Wave 9)**: Trimmed verifier `staging_` overhead and fixed multi-GPU VMM active-device context restoration.
+
+### 3. AVX-512BW Host CPU Expert Pool
+- **Zero-Spill AVX-512BW Kernels (`STRATA_KQ512=1`, Wave 1/6)**: Hybrid 2-row `kq512` and register-spill-free 1-row `Q4_K` / `Q5_1` AVX-512BW kernels.
+- **Work-Weighted Scheduling & Parallel Quantization (Wave 6/9)**: Work-weighted CPU thread pool (`STRATA_POOL_WEIGHTED=1`), plus Wave 9 `POOL_DEP`, L1 `h-quant`, and `PAR_DEP_ACTQ` parallel activation quantization.
+
+### 4. Heterogeneous Vision Offload & Serving Tweaks
+- **Dedicated Third-GPU Vision Offload**: Compile `strata-vision` separately for `sm_50` (e.g., Quadro K620) and pin via `"vision": { "cuda_device": 2 }` so multimodal requests never evict expert cache or KV cache on the main GPUs.
+- **Low-Latency HTTP Streaming**: Enabled `TCP_NODELAY` on streaming response sockets in `serve/server.py`, paired with reasoning loop recovery (`reasoning_loop_recovery: "recover"`, `reasoning_budget_tokens: 8192`).
+
+---
+
+## Commit Wave Summary
+
+| Wave | Commit | Highlights |
+| --- | --- | --- |
+| Baseline | `4a7b4b3` | Fork baseline from `strata-ampere` |
+| Wave 1 | `fe68a18` | SM75 V2K tuning, NVLink push + VRAM flags, vectorized prefill HC, hybrid 2-row `kq512` |
+| Wave 2 | `d34d2bb` | K-quant direct pointer-table MMQ in `strata_kq`, TP2 prefill balance |
+| Wave 3 | `98763c5` | SM75 3×FP16 TC `qsa_select` (9.0×, 0% top-k diff) + per-chunk `stream_all` TP2 balance (67/53) |
+| Wave 4 | `121f0a2` | SM75 K256 coalesced INT8 TC Q8 GEMV (1.35–2.56×), `qsa_select` `nq>=2` gate, parallel TP2 park/restore |
+| Wave 5 | `5db255f` | SM75 1-buf 3×FP16 TC GDN scan + fused out-norm (2.5×), fused DS4/D4 `swiglu_quant`, `head_tp2` TC `C>=3` |
+| Wave 6 | `2394fad` | Zero-spill 1-row Q4_K/Q5_1 AVX-512BW, work-weighted CPU pool, Park fix |
+| Wave 7 | `366077d` | SM75 QSA INT8 TC split-attn (2.9–6.8×), TP2 native Q5_K MTP head (2×), TP2 Park `ckpt_pool` (2.4×) |
+| Wave 8 | `3c48506` | SM75 5–8 column interleaved MMVQ table (`kIlRows58_75`) |
+| Wave 9 | `9031c97` | Port `STRATA_IDX_FP16` (+SM75 TC), Verifier `staging_` trim, CPU `POOL_DEP` + L1 `h-quant` + `PAR_DEP_ACTQ`, VMM active-device fix |
+
+---
+
+## Build & Deployment Quickstart
+
+### 1. Build for Turing (`sm_75`)
 ```bash
-export PATH=/usr/local/cuda-13.1/bin:$PATH
-cmake -B build86 -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build86 --target strata -j $(nproc)
+cmake -B build75 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
+cmake --build build75 -j$(nproc)
+```
+
+### 2. Host System Prerequisites (Linux)
+- **Kernel boot parameters** (`/etc/default/grub`):
+  ```text
+  iommu=pt hugepagesz=2M hugepages=36864
+  ```
+- **Verify NVLink P2P**:
+  ```bash
+  nvidia-smi topo -m      # Expect NV2 between GPU0 and GPU1
+  nvidia-smi topo -p2p r  # Expect OK between GPU0 and GPU1
+  ```
+- **Power cap & persistence** (optional, decode is unaffected at 200W):
+  ```bash
+  sudo nvidia-smi -pm 1
+  sudo nvidia-smi -i 0,1 -pl 200
+  ```
+- **Recommended**: Pin `nvidia-*` and `libnvidia-*` in `/etc/apt/apt.conf.d/` (`Unattended-Upgrade::Package-Blacklist`) to prevent unattended driver upgrades from causing NVML version mismatches on headless servers.
+
+### 3. Launch
+Copy `strata-q4kxl-2x2080ti.example.json`, update your model/pack/executable paths, and run:
+```bash
+ulimit -l unlimited
+python serve/server.py --engine strata --config strata-q4kxl-2x2080ti.json --port 8080
 ```
 
 ---
 
-## Quick Start
+## Credits & License
 
-Choose the drafter preset that best matches your workload (same `build86/strata` binary, zero recompilation):
-
-### Choosing a Drafter: `MTP-6` vs `DFlash2 Q4_0`
-
-Both presets run strictly lossless (`temperature=0`, `STRATA_ROUTE_TAIL_SKIP=0`) on `2× RTX 3080 20 GB` (`TP=2 + EP=2`, `Qwen3.8-Flash-Next-UD-Q4_K_XL`, `REPS=2` head-to-head 6-workload suite):
-
-| Workload | `MTP-6` (Balanced) | `DFlash2 Q4_0` (`conf=0.35`, Code/Reasoning) | Delta |
-|---|---:|---:|---:|
-| `code` (Python LRU + tests) | 156.76 tok/s | **171.42 tok/s** | **+9.4%** |
-| `math` (Proofs & recurrence) | 158.14 tok/s | **166.87 tok/s** | **+5.5%** |
-| `reasoning` (Multi-step logic) | 183.94 tok/s | **197.95 tok/s** | **+7.6%** |
-| `en_tech` (CUDA architecture) | 142.48 tok/s | **144.98 tok/s** | +1.8% |
-| `zh_qa` (Systems Q&A) | **142.54 tok/s** | 140.87 tok/s | -1.2% |
-| `creative` (Chinese sci-fi) | **135.11 tok/s** | 122.64 tok/s | -9.2% |
-| **6-Workload Mean (decode / e2e)** | `153.16 / 137.48 tok/s` | **`157.45 / 141.01 tok/s`** | **+2.80%** |
-
-- **Pick `DFlash2 Q4_0`** ([examples/strata-2x3080-20g-dflash2.example.json](examples/strata-2x3080-20g-dflash2.example.json)) if you mainly do **coding, math, or structured reasoning** (keep `--draft-conf 0.35` and `--vram-reserve-mib 1050`; lowering `--draft-conf` below `0.35` increases unique cold-expert DDR4 traffic on partial-VRAM setups and slows decode down).
-- **Pick `MTP-6`** ([examples/strata-2x3080-20g.example.json](examples/strata-2x3080-20g.example.json)) if you want the most **balanced all-rounder** or do heavy **creative writing** (`+12.5 tok/s` faster on high-entropy creative text).
-
-### Launch Steps
-
-1. Copy your chosen template (`examples/strata-2x3080-20g-dflash2.example.json` or `examples/strata-2x3080-20g.example.json`) to your deployment directory and replace `/path/to/...` and `CHANGE_ME_API_KEY`.
-2. Adjust `--pool-workers` and `--pool-cores` to match your CPU topology (the examples pin 15 workers across 8 CCXs on a 24-core Threadripper 3960X).
-3. Launch the server using [examples/start-strata-ampere.sh](examples/start-strata-ampere.sh) or `serve/server.py`:
-
-```bash
-python3 serve/server.py --config /path/to/strata-2x3080-20g.json
-```
-
-> **Note for 20 GB RTX 3080 / Ampere cards**: Keep `--vram-reserve-mib 760` (MTP-6) or `1050` (DFlash2 `Q4_0`) with `--vram-reserve-later-mib 544` (or higher if driving a display) to maintain `>= 512 MiB` free VRAM headroom on GPU0.
-
----
-
-## Upstream Attribution & License
-
-`strata-ampere` is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) and is distributed under the original **MIT License** — see [LICENSE](LICENSE). All credit for the base Strata engine, pack format, KV streaming, and verification framework belongs to Niko1221 and the Strata contributors.
+- Upstream engine: [Niko1221/Strata](https://github.com/Niko1221/Strata)
+- TP=2 + EP=2 baseline: [zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere)
+- License: MIT (inherited from upstream)

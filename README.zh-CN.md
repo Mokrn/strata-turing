@@ -1,7 +1,7 @@
-# strata-ampere
+# strata-turing
 
 <p align="center">
-  <b>面向 Ampere（<code>sm_86</code>）双卡 MoE 推理的 <a href="https://github.com/Niko1221/Strata">Strata</a> 无损高吞吐 TP=2 + EP=2 魔改分支。</b>
+  <b>基于 <a href="https://github.com/zongxinqian/strata-ampere">strata-ampere</a> 与上游 <a href="https://github.com/Niko1221/Strata">Strata</a> 深度魔改的 Turing (<code>sm_75</code>) NVLink 双卡无损 TP=2 + EP=2 MoE 推理引擎。</b>
 </p>
 
 <p align="center">
@@ -9,107 +9,154 @@
   <a href="README.md">English</a>
 </p>
 
-`strata-ampere` 基于 [Strata](https://github.com/Niko1221/Strata)（`0.1.60.1`）深度优化，目标是在消费级双卡 Ampere（`sm_86`，例如 2× 魔改 RTX 3080 20 GB，跨 CPU Host Bridge 非 P2P PCIe Gen4 x16）+ 多通道 DDR4 主机 CPU 混合推理架构上，以**严格无损精度**榨干 MoE 大模型的 Decode 吞吐。
+`strata-turing` 以 [zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere) 为基线、源自最上游 [Niko1221/Strata](https://github.com/Niko1221/Strata)（`0.1.60.1`）。与面向 Ampere（`sm_86`）非 P2P PCIe 双卡的 `strata-ampere` 不同，本仓库经过 **Wave 1 – Wave 9 共 9 轮系统性重构**，专门针对 **Turing (`sm_75`) + NVLink (`NV2`) P2P 双卡 + AVX-512BW 主机 CPU 专家池** 进行了微内核重写与全链路调优。
 
-在 `Qwen3.8-Flash-Next-UD-Q4_K_XL`（48 层、每层 512 路由专家、256K 上下文、`int8` KV 且 32K 常驻显存）上，`strata-ampere` 实测 6 场景中位均值达 **`159.68 tok/s`**（相比基线 `91.42 tok/s` **+74.7%**，相比早期 TP=2 Surgery 5 `111.02 tok/s` **+43.8%**），全程保持**零降量化**、**绝不跳过冷门专家**（`STRATA_ROUTE_TAIL_SKIP=0`）与 **BF16** TP2 AllReduce 精度。
-
----
-
-## 核心优化亮点
-
-1. **非 P2P 双卡 `TP=2 + EP=2` 全链路架构**
-   - 全 48 层注意力 / GDN / QSA / 共享 MLP / LM Head 50/50 Tensor Parallel + 24,576 专家 50/50 互不重叠 Expert Parallel（`STRATA_TP2=1`），完整支持 TP=2 多轮前缀缓存 Checkpoint（`--prompt-cache 6`）。
-   - Prefill 采用全双工 Copy-Engine DMA BF16 `TpComm`，Decode 采用低延迟环形 Mapped-Host BF16 AllReduce；移除 `src/kernels/cuda/tp_comm.cu` 中 `ld.acquire.sys` 轮询里的 `__nanosleep(40)`（`96x AR` 实测降低 `~80–91 us`）。
-   - Prefill 锁页冷专家采用 50/50 奇偶 EP 并行加载与计算，均衡双卡负载。
-
-2. **Ampere（`sm_86`）Dense 与 MoE 专家 CUDA 微核深度优化**
-   - **`Q8_0` / `Q4_0` `sm_86` 专用微核**（`src/kernels/cuda/q8_sm86_fast.cuh`、`src/kernels/cuda/q4_sm86.cuh`、`src/kernels/cuda/native_mmvq.cu`）：重调 `RPB/TPR` 分块，新增 `subwarp_kernel`、`row1_direct_kernel`、显式 `__launch_bounds__` 及 `native_mmvq_pair`（支持 `Q8_0`/`Q4_0` `ncols >= 1`）。
-   - **RTX 3080（68 SMs）实测 `kIlRows_86` 表格**（`src/kernels/cuda/native_mmvq.cu`）：基于 `mmvq_il_parity --bench --emit-table` 重标 `Q4_K`、`Q6_K`、`IQ4_XS`、`Q3_K`（替换原 RTX A4000 表项；如 `Q4_K 6144x2560 T=2` 从 `24.8 us` 降至 `16.0 us`）。
-   - **36 层 GDN Split 兼容树解码**（`src/kernels/cuda/verify_kernels.cu`）：为 `gdn_step_split_kernel` 补齐 `bool TREE`（`tree_fork`/`tree_parent`）分支并在 `sm_86` 默认开启 `STRATA_GDN_SPLIT=1`。
-   - **`S27` 常驻专家核优化**（`src/kernels/cuda/iq_kernels.cu`）：`S27<13>::load` 加入 `__ldg` 只读缓存加载，`sm_86` 默认 `gy_gu=16`、`gy_dn=16`（保持 `gth=128`）。
-
-3. **MTP TP=2 草稿融合与树投机策略校准**
-   - `--mtp-q4 all` 草稿头 Q4_0 缩容重分配，为 GPU0 腾出 ~130 MiB 换取更多常驻热专家。
-   - `uint4` 向量化 TP2 发布/等待、融合 `bump_round`、`(double)` warp 并行 `sumexp` 归约、`mtp_tp2_merge_head` 内嵌 `dvocab` 映射，并用 `native_mmvq_pair` 融合 `k_proj + v_proj`（`src/core/mtp.cpp`、`src/kernels/cuda/verify_kernels.cu`）。
-   - 基于 `STRATA_SPEC_TRACE` 实测重标 `STRATA_SPEC_FIXED_TABLE=10.5,12.2,14.0,16.1,20.2,23.6`、`STRATA_SPEC_R_OP=0.130`、`STRATA_SPEC_NO_HICONF=0` 与 `--spec-min-p 0.22`（配合 `STRATA_TREE_FORK=1`）。
-
-4. **CPU 专家池与内存带宽对齐**
-   - `--pool-workers 15` 跨 8 个 CCX 绑核（`15 worker + 1 host` = 16 活跃线程），在 Threadripper 3960X 四通道 DDR4-3200 上稳定吃满 ~77.8 GB/s 带宽上限且避免跨 CCX 争抢。
+在 `Qwen3.8-Flash-Next-UD-Q4_K_XL`（256K 上下文、32K 显存常驻 `int8` KV、MTP `--spec 6`、Engram PLE `--ple-io direct`、零专家丢弃 `STRATA_ROUTE_TAIL_SKIP=0`）下，**Wave 9 (`9031c97`)** 在 2× RTX 2080 Ti 22GB（200W 功耗墙）上实测可达：
+- **短对话 Decode**：中位数 **111.8 tok/s**（峰值 **151.1 tok/s**，首字延迟 **0.26 s**）
+- **Agent 多轮会话 Decode**：中位数 **107.6 tok/s**（前缀缓存命中率 **70.2%**）
+- **32K 全冷启动 Prefill**：中位数 **2,360.0 tok/s**（首字延迟 **13.62 s**）
+- **4 并发突发总吞吐**：**101.9 tok/s**
+- **100K 超长上下文实战**：在 90K–104K 上下文下依然稳定维持 **2,158–2,248 tok/s Prefill** 与 **106–124 tok/s Decode**。
 
 ---
 
-## 实测性能（`REPS=3` 中位数）
+## 参考硬件平台（HP Z4 G4）
 
-**测试平台**：2× RTX 3080 20 GB（`sm_86`，320 W，非 P2P PCIe Gen4 x16，CUDA 13.1），AMD Threadripper 3960X（24c/48t，`performance` 调频），128 GB 四通道 DDR4-3200。  
-**测试模型与口径**：`Qwen3.8-Flash-Next-UD-Q4_K_XL`（`temperature=0`、`presence_penalty=0`、`enable_thinking=False`、`--kv int8 --kv-resident 32768`、`STRATA_ROUTE_TAIL_SKIP=0`、`STRATA_TP_AR_MODE=bf16`）。
-
-| 场景 | 基线 (11-20) | TP=2 Surgery 5 (11-21) | **`strata-ampere` 客户端 (`srv_decode`)** | 3 轮峰值 | `e2e_out_tok_s` |
-|---|---:|---:|---:|---:|---:|
-| `ctx512` | 91.6 | 103.2 (`103.1`) | **155.2** (`154.9`) | **160.2** | 101.6 |
-| `ctx2048` | 97.2 | 118.5 (`118.3`) | **168.4** (`168.0`) | **171.7** | 87.9 |
-| `ctx8192` | 91.9 | 115.9 (`115.8`) | **169.1** (`168.7`) | **169.7** | 56.3 |
-| `ctx32768` | 101.1 | 111.6 (`111.4`) | **171.9** (`171.3`) | **176.4** | 25.9（`3,407.1` srv prefill） |
-| `creative` | 77.4 | 93.1 (`93.0`) | **131.5** (`131.3`) | 135.3 | 114.0 |
-| `code` | 89.3 | 123.8 (`123.6`) | **162.0** (`161.5`) | 165.0* | 136.4 |
-| **6 项综合均值** | **91.42** | **111.02** (`110.87`) | **`159.68 tok/s`** (`159.28`) | — | **`87.02 tok/s`** |
-
-> \*同版二进制在 `STRATA_SPEC_R_OP=0.120` 下 `code` 曾录得单次 `189.1 tok/s` 峰值。`bench.py` 中 `creative` 紧接 `code` 交替执行，瞬时专家缓存命中率由 `84.1%` 降至 `78.4–79.1%`。
-
-### 精度与稳定性验证
-
-- **Parity 回归套件**：19/19 项核心 CUDA/CPU parity 与微基准 `0` 失败（含 `verify_parity`、`native_multi_parity`、`gdn_parity` 默认/`SPLIT=0`/`SPLIT=1`、`router_top10_parity`、`mmvq_il_parity`、`sampler_parity`、`gr_parity`、`native_expert_parity`、`q8_gemv_bench`、`router_chain_bench`、`mmvf_rows_parity`、`spec_proposal_parity`、`spec_verify_parity`、`qsa_parity`、`shared_expert_parity`）。`fused_gr_bench` 中实际生产路径 `Q8`/`Q8-PK` 对齐正常（`rel rms mixed 0.0012–0.0016`），仅预存历史 BF16 `apply 1` 存在 12 例已知差异（`apply 0` 逐比特一致）。
-- **超长上下文大海捞针**：~150K 字符 / ~87K prompt tokens（深度 0.5）**3/3 精确命中**。
-- **显存与告警**：全过程 `0` 条 `#2065` / `min_free` 告警，压测后 GPU0 余量 `536 MiB >= 512 MiB`。
+| 组件 | 配置 | 关键调优说明 |
+| --- | --- | --- |
+| **主推理 GPU** | 2× NVIDIA RTX 2080 Ti **22GB** (`sm_75`, TU102) | **NVLink `NV2` P2P 开启**、200W 功耗墙、Persistence Mode、`gpu-unlock` 2.0.0 DKMS 算力解锁 |
+| **独立视觉 GPU** | 1× NVIDIA Quadro K620 2GB (`sm_50`) | 可选；单独编译 `sm_50` 版 `strata-vision` 绑定 `cuda_device: 2`，零挤占主卡显存 |
+| **CPU** | Intel Xeon W-2135 (6C/12T, **AVX-512BW**) | `--pool-cores 0,1,2,3,4,6,7,8,9,10` + `--host-core last`（隔离调度核减少抖动） |
+| **内存与内核** | 128 GiB DDR4 | 启动参数预留 **72 GiB 静态 2MB HugePages**（`hugepagesz=2M hugepages=36864`、`iommu=pt`） |
+| **软件环境** | Ubuntu 24.04 (Linux 6.8), Driver `580.196.07`, CUDA 12.8 | CMake Release + `-DCMAKE_CUDA_ARCHITECTURES=75` |
 
 ---
 
-## 编译指南（`sm_86`）
+## 实测性能数据
 
-依赖 CUDA Toolkit 13.1（或兼容 `sm_86` 的 12.x+）、CMake、Ninja 与 C++20 编译器：
+### 1. 标准基准测试（`tools/strata_bench.py --clients 4 --long`）
 
+测试模型：`Qwen3.8-Flash-Next-UD-Q4_K_XL`（温度 `0`、thinking off、每项 3 轮取中位数，2× RTX 2080 Ti 22GB 200W）：
+
+| 指标 | Wave 3 (`98763c54`) | Wave 9 (`9031c97`) | Wave 9 区间 | 提升 |
+| --- | ---: | ---: | --- | ---: |
+| **Chat Decode** | 95.40 tok/s | **111.80 tok/s** | 71.50 – 151.10 | **+17.2%** |
+| **Chat TTFT** | 0.33 s | **0.26 s** | 0.23 – 0.39 s | **-22.2%** |
+| **4K Fresh Prefill** | 1,908.30 tok/s | **2,036.70 tok/s** | 1,861.8 – 2,113.5 | **+6.7%** |
+| **4K TTFT** | 2.13 s | **2.00 s** | 1.93 – 2.19 s | **-6.4%** |
+| **16K Fresh Prefill** | 2,219.90 tok/s | **2,325.60 tok/s** | 2,315.7 – 2,366.1 | **+4.8%** |
+| **16K TTFT** | 7.28 s | **6.95 s** | 6.83 – 6.98 s | **-4.5%** |
+| **32K Fresh Prefill** | 2,285.10 tok/s | **2,360.00 tok/s** | 2,349.1 – 2,373.4 | **+3.3%** |
+| **32K TTFT** | 14.10 s | **13.62 s** | 13.55 – 13.69 s | **-3.4%** |
+| **Agent 5 轮 Decode** | 90.10 tok/s | **107.60 tok/s** | 68.80 – 131.40 | **+19.4%** |
+| **Agent 缓存命中率** | 70.12% | **70.17%** | 68.76% – 70.27% | +0.1% |
+| **Agent TTFT (中位数)** | 2.34 s | **2.29 s** | 1.50 – 70.47 s* | **-2.4%** |
+| **4 并发突发总吞吐** | 76.51 tok/s | **101.89 tok/s** | 68.69 – 106.83 | **+33.2%** |
+
+*\*注：Agent 测试中个别轮次受在线服务单槽外部请求排队影响出现 48–70s 尖峰，中位数仍为 2.29s。*
+
+### 2. 超长上下文实战数据（Wave 9, 50K–104K 上下文）
+
+| 总上下文 (tokens) | 命中缓存 | 实际 Prefill | Prefill 速度 (耗时) | 生成长度 | Decode 速度 | MTP Draft 接受 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 49,917 | 0 | 49,917 | **1,951.4 tok/s** (25.58 s) | 354 | **99.6 tok/s** | 258 / 351 |
+| 90,688 | 50,270 | 40,418 | **2,158.3 tok/s** (18.73 s) | 2,869 | **106.9 tok/s** | 1,740 / 2,811 |
+| 93,763 | 0 | 93,763 | **2,158.5 tok/s** (43.44 s) | 198 | **87.7 tok/s** | 146 / 223 |
+| 97,421 | 96,246 | 1,175 | 731.5 tok/s (1.61 s) | 1,800 | **124.4 tok/s** | 1,424 / 1,709 |
+| 99,271 | 16,384 | 82,887 | **2,248.1 tok/s** (36.87 s) | 779 | **111.2 tok/s** | 531 / 719 |
+| 100,075 | 100,049 | 26 | — (0.25 s) | 4,086 | **106.2 tok/s** | 2,443 / 4,067 |
+| 104,186 | 100,070 | 4,116 | 1,565.0 tok/s (2.63 s) | 1,625 | **107.8 tok/s** | 1,050 / 1,451 |
+
+---
+
+## 核心技术魔改（Wave 1 – Wave 9）
+
+Turing (`sm_75`) 缺少 Ampere 的原生 BF16 Tensor Core 与 `cp.async`，但 2080 Ti 拥有出色的 FP16/INT8 Tensor Core 和 NVLink P2P 互联能力。9 轮优化围绕四大模块展开：
+
+### 1. Turing (`sm_75`) Tensor Core 与 CUDA 微内核重写
+- **3×FP16 高精度 Tensor Core 模拟算子**：
+  - **QSA Select (`STRATA_SELECT_SM75_TC=1`, Wave 3/4)**：3×FP16 TC 重写 `qsa_select`，**9.0× 加速、0% top-k 差异**，带 `nq>=2` 门控。
+  - **GDN Scan + 融合输出归一化 (`STRATA_GDN_TC=1`, Wave 5)**：单缓冲 3×FP16 TC GDN 扫描 + 融合 out-norm（**2.5× 加速**）。
+  - **QSA Indexer FP16 (`STRATA_IDX_FP16`, Wave 9)**：移植 FP16 Indexer 并补齐 SM75 TC 支持。
+- **INT8 Tensor Core 量化计算**：
+  - **K256 合并访存 INT8 TC Q8 GEMV (`STRATA_Q8_FAST=1`, `STRATA_Q8_TC=1`, Wave 4/5)**：**1.35–2.56× 加速**，并支持 `head_tp2` TC（`C>=3`）。
+  - **QSA INT8 TC Split-Attention (`STRATA_QSA_SPLIT_ATTN=1`, Wave 7)**：SM75 专用分片注意力（**2.9–6.8× 加速**）。
+- **K-Quant 与投机验证微内核**：
+  - **SM75 专家 V2K & 5–8 列交错 MMVQ 表 (`kIlRows58_75`, Wave 1/8)**：优化 `--spec 6` 及 lookup 验证窗口的小批量矩阵向量乘。
+  - **直接指针表 MMQ (`STRATA_MMQ_DIRECT=1`, `STRATA_MMQ_KQ=1`, Wave 2)**：在独立库 `libstrata_kq.so` 中实现 K-quant 直接指针表 MMQ。
+  - **算子融合（Wave 1/5）**：向量化 Prefill Hyper-Connection（HC）、融合 `DS4/D4 swiglu_quant`（`STRATA_PF_SWIGLU_QUANT=1`）。
+
+### 2. 双卡 NVLink P2P `TP=2 + EP=2` 通信与负载均衡
+- **NVLink Push + VRAM Flag FP16 AllReduce（Wave 1）**：替代 PCIe host-ring 轮询，通过 `STRATA_TP_AR_P2P=1`、`STRATA_TP_AR_VRAM_FLAG=1`、`STRATA_TP_AR_MODE=fp16` / `STRATA_TP_AR_DECODE=fp16` 走 NVLink 直接推送与显存标志同步。
+- **非对称 Prefill 负载切分（Wave 2/3）**：通过 `STRATA_TP2_PF_R0_PCT=67` 与 per-chunk `stream_all` 比例 `STRATA_TP2_PF_STREAM_R0_PCT=53`（67/53 分配）消除长上下文 Prefill 双卡木桶效应。
+- **TP=2 全链路补齐（Wave 4/6/7/9）**：
+  - **TP2 原生 Q5_K MTP Head (`STRATA_MTP_HEAD_TP2=1`, Wave 7)**：投机解码 MTP 头部 **2.0× 加速**。
+  - **TP2 Park 与 Checkpoint Pool (`STRATA_CKPT_POOL=1`, `STRATA_CKPT_POOL_READY=14`, Wave 6/7)**：会话 Park/Restore **2.4× 加速**。
+  - **Verifier 与 VMM 修复（Wave 9）**：裁剪 Verifier `staging_` 暂存开销，修复多卡 VMM active-device 上下文切换问题。
+
+### 3. Host CPU（AVX-512BW）专家池优化
+- **零寄存器溢出 AVX-512BW 微内核 (`STRATA_KQ512=1`, Wave 1/6)**：混合 2-row `kq512` 与零溢出的 1-row `Q4_K` / `Q5_1` AVX-512BW 实现。
+- **工作量加权调度与并行量化（Wave 6/9）**：引入 `STRATA_POOL_WEIGHTED=1` 工作量加权线程池，Wave 9 新增 `POOL_DEP`、L1 `h-quant` 与 `PAR_DEP_ACTQ` 并行激活量化。
+
+### 4. 第三卡视觉卸载与服务端调优
+- **异构第三卡视觉卸载**：为 Maxwell (`sm_50`) 单独编译 `strata-vision` 并通过 `"vision": { "cuda_device": 2 }` 固定运行在 Quadro K620 上，避免多模态编码抢占双 2080 Ti 显存。
+- **服务端低延迟微调**：`serve/server.py` 流式响应 socket 开启 `TCP_NODELAY`，配合 `reasoning_loop_recovery: "recover"`、`reasoning_budget_tokens: 8192` 防止长思考死循环。
+
+---
+
+## Wave 1 – Wave 9 演进记录
+
+| 阶段 | Commit | 核心改动 |
+| --- | --- | --- |
+| Baseline | `4a7b4b3` | 基于 `strata-ampere` 建立基线 |
+| Wave 1 | `fe68a18` | SM75 V2K 调优、NVLink push + VRAM flags、向量化 prefill HC、混合 2-row `kq512` |
+| Wave 2 | `d34d2bb` | `strata_kq` K-quant 直接指针表 MMQ、TP2 prefill 负载均衡 |
+| Wave 3 | `98763c5` | SM75 3×FP16 TC `qsa_select`（9.0× 加速，0% top-k 差异）+ per-chunk `stream_all` TP2 67/53 均衡 |
+| Wave 4 | `121f0a2` | SM75 K256 合并访存 INT8 TC Q8 GEMV（1.35–2.56×）、`qsa_select` `nq>=2` 门控、并行 TP2 park/restore |
+| Wave 5 | `5db255f` | SM75 单缓冲 3×FP16 TC GDN scan + 融合 out-norm（2.5×）、融合 DS4/D4 `swiglu_quant`、`head_tp2` TC `C>=3` |
+| Wave 6 | `2394fad` | 零溢出 1-row Q4_K/Q5_1 AVX-512BW、工作量加权 CPU 线程池、Park 修复 |
+| Wave 7 | `366077d` | SM75 QSA INT8 TC split-attn（2.9–6.8×）、TP2 原生 Q5_K MTP head（2×）、TP2 Park `ckpt_pool`（2.4×） |
+| Wave 8 | `3c48506` | SM75 5–8 列交错 MMVQ 表（`kIlRows58_75`） |
+| Wave 9 | `9031c97` | 移植 `STRATA_IDX_FP16`（+SM75 TC）、Verifier `staging_` 裁剪、CPU `POOL_DEP` + L1 `h-quant` + `PAR_DEP_ACTQ`、VMM active-device 修复 |
+
+---
+
+## 编译与部署指南
+
+### 1. 编译 Turing (`sm_75`) 引擎
 ```bash
-export PATH=/usr/local/cuda-13.1/bin:$PATH
-cmake -B build86 -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build86 --target strata -j $(nproc)
+cmake -B build75 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
+cmake --build build75 -j$(nproc)
+```
+
+### 2. 系统配置建议（Linux）
+- **内核启动参数**（`/etc/default/grub`）：
+  ```text
+  iommu=pt hugepagesz=2M hugepages=36864
+  ```
+- **检查 NVLink P2P 状态**：
+  ```bash
+  nvidia-smi topo -m      # 确认 GPU0 <-> GPU1 为 NV2
+  nvidia-smi topo -p2p r  # 确认 GPU0 <-> GPU1 为 OK
+  ```
+- **功耗墙与持久模式**（实测 200W 不影响解码速度）：
+  ```bash
+  sudo nvidia-smi -pm 1
+  sudo nvidia-smi -i 0,1 -pl 200
+  ```
+- **运维提示**：建议在 `/etc/apt/apt.conf.d/` 中将 `nvidia-`、`libnvidia-` 加入 `Unattended-Upgrade::Package-Blacklist`，防止无人值守后台升级驱动导致内核与用户态 NVML 版本不匹配。
+
+### 3. 启动服务
+复制 `strata-q4kxl-2x2080ti.example.json` 并替换为你的本地模型与二进制路径：
+```bash
+ulimit -l unlimited
+python serve/server.py --engine strata --config strata-q4kxl-2x2080ti.json --port 8080
 ```
 
 ---
 
-## 快速启动与草稿模型选型
+## 致谢与协议
 
-同一份 `build86/strata` 二进制无需重新编译，即可通过配置文件在 **MTP-6** 与 **DFlash2 Q4_0** 两种草稿模型间自由切换：
-
-### 草稿模型对比：`MTP-6` vs `DFlash2 Q4_0`
-
-在 `2× RTX 3080 20 GB`（`TP=2 + EP=2`、`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`temperature=0`、`STRATA_ROUTE_TAIL_SKIP=0`）上的同口径 6 场景端到端实测对比：
-
-| 场景 | `MTP-6`（均衡通用） | `DFlash2 Q4_0`（`conf=0.35`，代码/推理向） | 变化 |
-|---|---:|---:|---:|
-| `code`（Python 算法与测试） | 156.76 tok/s | **171.42 tok/s** | **+9.4%** |
-| `math`（数论与递推证明） | 158.14 tok/s | **166.87 tok/s** | **+5.5%** |
-| `reasoning`（多步逻辑推理） | 183.94 tok/s | **197.95 tok/s** | **+7.6%** |
-| `en_tech`（CUDA 架构解析） | 142.48 tok/s | **144.98 tok/s** | +1.8% |
-| `zh_qa`（中文系统技术问答） | **142.54 tok/s** | 140.87 tok/s | -1.2% |
-| `creative`（中文微科幻创作） | **135.11 tok/s** | 122.64 tok/s | -9.2% |
-| **6 场景均值（decode / e2e）** | `153.16 / 137.48 tok/s` | **`157.45 / 141.01 tok/s`** | **+2.80%** |
-
-- **偏代码 / 数学 / 逻辑推理推荐选 `DFlash2 Q4_0`**：使用 [examples/strata-2x3080-20g-dflash2.example.json](examples/strata-2x3080-20g-dflash2.example.json)（建议保持 `--draft-conf 0.35` 与 `--vram-reserve-mib 1050`；在半驻留显存架构下把 `--draft-conf` 调低会引入更多冷专家 DDR4 读取，反而变慢）。
-- **偏中文写作 / 全场景均衡推荐选 `MTP-6`**：使用 [examples/strata-2x3080-20g.example.json](examples/strata-2x3080-20g.example.json)（`creative` 高随机性创作快 `~12.5 tok/s`）。
-
-### 启动步骤
-
-1. 按需复制对应的脱敏配置模板（`examples/strata-2x3080-20g-dflash2.example.json` 或 `examples/strata-2x3080-20g.example.json`），替换其中的 `/path/to/...` 模型/引擎路径以及 `CHANGE_ME_API_KEY`。
-2. 按你的 CPU 物理核拓扑调整 `--pool-workers` 与 `--pool-cores`（模板默认针对 24 核 Threadripper 3960X 跨 8 CCX 绑定 15 个 worker）。
-3. 使用 [examples/start-strata-ampere.sh](examples/start-strata-ampere.sh) 或直接运行：
-
-```bash
-python3 serve/server.py --config /path/to/strata-2x3080-20g.json
-```
-
----
-
-## 上游致谢与开源协议
-
-`strata-ampere` 派生自 [Niko1221/Strata](https://github.com/Niko1221/Strata)，继续遵循原仓库的 **MIT License**（见 [LICENSE](LICENSE)）。基础引擎架构、Pack 格式、KV Streaming 与验证框架均归功于 Niko1221 及 Strata 社区贡献者。
+- 最上游推理引擎：[Niko1221/Strata](https://github.com/Niko1221/Strata)
+- TP=2 + EP=2 架构基线：[zongxinqian/strata-ampere](https://github.com/zongxinqian/strata-ampere)
+- 开源协议：沿用上游 MIT License
