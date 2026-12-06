@@ -11,6 +11,10 @@ public:
     static constexpr size_t kRingSlots = 8;
     static constexpr size_t kP2pDecSlotFloats = 65536;
     static constexpr int64_t kP2pPipeElems = 8LL << 20;
+    static constexpr size_t kP2pQsaSlots = 8;
+    static constexpr size_t kP2pQsaSelInts = 65536;
+    static constexpr int kP2pQsaPfRingSlots = 8;
+    static constexpr size_t kP2pQsaPfSlotBytes = 1u << 20;
 
     TpComm() = default;
     ~TpComm();
@@ -25,6 +29,13 @@ public:
     size_t max_floats() const { return max_floats_; }
     size_t slot_floats() const { return slot_floats_; }
     bool p2p() const { return p2p_; }
+    bool p2p_qsa_ready() const { return p2p_ && d_p2p_qsa_sel_[0] != nullptr && d_p2p_qsa_flag_[0] != nullptr; }
+    void p2p_push_qsa_sel_dec(const int32_t* src, int slot, int dst_off_ints, int n_ints,
+                              uint32_t sig_val, int rank, void* stream);
+    void p2p_recv_qsa_sel_dec(int32_t* dst, int slot, int src_off_ints, int n_ints,
+                              uint32_t wait_val, bool reset_after, int rank, void* stream);
+    void p2p_push_qsa_sel_pf(const int32_t* src, int64_t n_ints, int rank, void* stream);
+    void p2p_recv_qsa_sel_pf(int32_t* dst, int64_t n_ints, int rank, void* stream);
 
 private:
     bool ensure_pipe(int rank);
@@ -42,6 +53,12 @@ private:
     float* d_dec_buf_[2] = {nullptr, nullptr};
     uint32_t* d_flag_[2] = {nullptr, nullptr};
     void* d_p2p_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    int32_t* d_p2p_qsa_sel_[2] = {nullptr, nullptr};
+    uint32_t* d_p2p_qsa_flag_[2] = {nullptr, nullptr};
+    int32_t* d_p2p_qsa_pf_sel_[2] = {nullptr, nullptr};
+    uint32_t* d_p2p_qsa_pf_rdy_[2] = {nullptr, nullptr};
+    uint32_t* d_p2p_qsa_pf_ack_[2] = {nullptr, nullptr};
+    uint32_t qsa_pf_step_[2][2] = {{0, 0}, {0, 0}};
 
     void* d_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     void* d_rx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};

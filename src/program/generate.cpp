@@ -5802,6 +5802,18 @@ int main(int argc, char** argv) {
             strata::core::WeightTable::set_tp_shard(0, 2);
             strata::core::NativeDense::set_tp_shard(0, 2);
             std::fprintf(stderr, "strata generate: STRATA_TP2=1: Dual-GPU Tensor Parallel (TP=2) + Expert Parallel (EP=2) active\n");
+            const char* qsplit_e = std::getenv("STRATA_TP_QSA_IDX_SPLIT");
+            const char* p2p_e = std::getenv("STRATA_TP_AR_P2P");
+            const bool want_qsplit = (qsplit_e != nullptr && std::atoi(qsplit_e) != 0) &&
+                                     (p2p_e == nullptr || std::atoi(p2p_e) != 0) &&
+                                     o.batch == 0 && std::getenv("STRATA_PREFILL_LAYER_MAJOR") == nullptr;
+            int can01 = 0, can10 = 0;
+            if (want_qsplit && cudaDeviceCanAccessPeer(&can01, 0, 1) == cudaSuccess &&
+                cudaDeviceCanAccessPeer(&can10, 1, 0) == cudaSuccess && can01 != 0 && can10 != 0) {
+                strata::core::qsa_set_tp_idx_split_rank(0, 0);
+                strata::core::qsa_set_tp_idx_split_rank(1, 1);
+                std::fprintf(stderr, "strata generate: STRATA_TP_QSA_IDX_SPLIT=1: QSA Indexer split 6+6 across CUDA0/CUDA1 over NVLink P2P\n");
+            }
         }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
@@ -22646,10 +22658,12 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    const size_t idx_elem = st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * idx_elem, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * idx_elem,
-                                           h_pool_full);
+                    if (!st.idx_peer_owned) {
+                        const size_t idx_elem = st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float);
+                        h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * idx_elem, h_pool);
+                        h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * idx_elem,
+                                               h_pool_full);
+                    }
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {
                         h_kv = hash_cells(pool, w, 0, L, h_kv);

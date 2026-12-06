@@ -666,6 +666,115 @@ __global__ void tp_unpack_add_q8_kernel(float* __restrict__ dst,
 
 }  // namespace
 
+__global__ void tp_signal_flag_kernel(volatile uint32_t* __restrict__ flag, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(val) : "memory");
+#else
+    __threadfence_system();
+    *flag = val;
+#endif
+}
+
+__global__ void tp_wait_flag_kernel(volatile uint32_t* __restrict__ flag, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t pf = 0;
+    for (;;) {
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(pf) : "l"(flag) : "memory");
+        if ((int32_t) (pf - val) >= 0) break;
+        __nanosleep(32);
+    }
+#else
+    while ((int32_t) (*flag - val) < 0) {}
+    __threadfence_system();
+#endif
+}
+
+__global__ void tp_push_bytes_kernel(const uint8_t* __restrict__ src,
+                                     uint8_t* __restrict__ peer_dst,
+                                     size_t n_bytes) {
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t n16 = n_bytes >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(peer_dst);
+    for (size_t i = tid; i < n16; i += stride) store_wt_u4(d4 + i, s4[i]);
+    for (size_t i = (n16 << 4) + tid; i < n_bytes; i += stride) *(volatile uint8_t*) (peer_dst + i) = src[i];
+}
+
+__global__ void tp_copy_i32_local_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst, int64_t n_ints) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n4 = n_ints >> 2;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (int64_t i = tid; i < n4; i += stride) d4[i] = load_cv_u4(s4 + i);
+    for (int64_t i = (n4 << 2) + tid; i < n_ints; i += stride) dst[i] = ((const volatile int32_t*) src)[i];
+}
+
+__global__ void __launch_bounds__(512)
+tp_qsa_push_sel_dec_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ peer_dst,
+                           int n_ints, volatile uint32_t* __restrict__ peer_flag, uint32_t sig_val) {
+    const int n4 = n_ints >> 2;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(peer_dst);
+    for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) store_wt_u4(d4 + i, s4[i]);
+    for (int i = (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(peer_dst + i), "r"((uint32_t) src[i]) : "memory");
+#else
+        *(volatile int32_t*) (peer_dst + i) = src[i];
+#endif
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(peer_flag), "r"(sig_val) : "memory");
+#else
+        __threadfence_system();
+        *peer_flag = sig_val;
+#endif
+    }
+}
+
+__global__ void __launch_bounds__(512)
+tp_qsa_recv_sel_dec_kernel(const int32_t* __restrict__ my_src, int32_t* __restrict__ dst,
+                           int n_ints, volatile uint32_t* __restrict__ my_flag,
+                           uint32_t wait_val, int reset_after) {
+    if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint32_t pf = 0;
+        for (;;) {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(pf) : "l"(my_flag) : "memory");
+            if ((int32_t) (pf - wait_val) >= 0) break;
+            __nanosleep(32);
+        }
+#else
+        while ((int32_t) (*my_flag - wait_val) < 0) {}
+        __threadfence_system();
+#endif
+    }
+    __syncthreads();
+    const int n4 = n_ints >> 2;
+    const uint4* s4 = reinterpret_cast<const uint4*>(my_src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) d4[i] = load_cv_u4(s4 + i);
+    for (int i = (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+        dst[i] = ((const volatile int32_t*) my_src)[i];
+    }
+    if (reset_after) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(my_flag), "r"(0u) : "memory");
+#else
+            __threadfence_system();
+            *my_flag = 0u;
+#endif
+        }
+    }
+}
+
+
 TpComm::~TpComm() {
     release();
 }
@@ -696,6 +805,11 @@ void TpComm::release_pipe() {
             cudaFree(d_flag_[r]);
             d_flag_[r] = nullptr;
         }
+        if (d_p2p_qsa_sel_[r] != nullptr) { cudaFree(d_p2p_qsa_sel_[r]); d_p2p_qsa_sel_[r] = nullptr; }
+        if (d_p2p_qsa_flag_[r] != nullptr) { cudaFree(d_p2p_qsa_flag_[r]); d_p2p_qsa_flag_[r] = nullptr; }
+        if (d_p2p_qsa_pf_sel_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_sel_[r]); d_p2p_qsa_pf_sel_[r] = nullptr; }
+        if (d_p2p_qsa_pf_rdy_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_rdy_[r]); d_p2p_qsa_pf_rdy_[r] = nullptr; }
+        if (d_p2p_qsa_pf_ack_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_ack_[r]); d_p2p_qsa_pf_ack_[r] = nullptr; }
         for (int b = 0; b < 2; ++b) {
             if (d_p2p_tx_[r][b] != nullptr) { cudaFree(d_p2p_tx_[r][b]); d_p2p_tx_[r][b] = nullptr; }
             if (d_tx_[r][b] != nullptr) { cudaFree(d_tx_[r][b]); d_tx_[r][b] = nullptr; }
@@ -806,6 +920,27 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                     }
                     cudaMemset(d_dec_buf_[r], 0, dec_bytes);
                     cudaMemset(d_flag_[r], 0, 64);
+                    const size_t qsa_sel_bytes = kP2pQsaSlots * kP2pQsaSelInts * sizeof(int32_t);
+                    const size_t qsa_flag_bytes = kP2pQsaSlots * 64u;
+                    const size_t qsa_pf_bytes = (size_t) kP2pQsaPfRingSlots * kP2pQsaPfSlotBytes;
+                    if (cudaMalloc((void**) &d_p2p_qsa_sel_[r], qsa_sel_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_p2p_qsa_flag_[r], qsa_flag_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_p2p_qsa_pf_sel_[r], qsa_pf_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_p2p_qsa_pf_rdy_[r], 64) == cudaSuccess &&
+                        cudaMalloc((void**) &d_p2p_qsa_pf_ack_[r], 64) == cudaSuccess) {
+                        cudaMemset(d_p2p_qsa_sel_[r], 0, qsa_sel_bytes);
+                        cudaMemset(d_p2p_qsa_flag_[r], 0, qsa_flag_bytes);
+                        cudaMemset(d_p2p_qsa_pf_sel_[r], 0, qsa_pf_bytes);
+                        cudaMemset(d_p2p_qsa_pf_rdy_[r], 0, 64);
+                        cudaMemset(d_p2p_qsa_pf_ack_[r], 0, 64);
+                    } else {
+                        (void) cudaGetLastError();
+                        if (d_p2p_qsa_sel_[r]) { cudaFree(d_p2p_qsa_sel_[r]); d_p2p_qsa_sel_[r] = nullptr; }
+                        if (d_p2p_qsa_flag_[r]) { cudaFree(d_p2p_qsa_flag_[r]); d_p2p_qsa_flag_[r] = nullptr; }
+                        if (d_p2p_qsa_pf_sel_[r]) { cudaFree(d_p2p_qsa_pf_sel_[r]); d_p2p_qsa_pf_sel_[r] = nullptr; }
+                        if (d_p2p_qsa_pf_rdy_[r]) { cudaFree(d_p2p_qsa_pf_rdy_[r]); d_p2p_qsa_pf_rdy_[r] = nullptr; }
+                        if (d_p2p_qsa_pf_ack_[r]) { cudaFree(d_p2p_qsa_pf_ack_[r]); d_p2p_qsa_pf_ack_[r] = nullptr; }
+                    }
                     for (int b = 0; b < 2; ++b) {
                         if (cudaMalloc(&d_p2p_tx_[r][b], pipe_tx_bytes) != cudaSuccess) {
                             alloc_ok = false;
@@ -877,8 +1012,12 @@ void TpComm::reset(uint32_t base) {
             if (d_flag_[r] != nullptr) {
                 cudaSetDevice(dev_[r]);
                 cudaMemcpy(d_flag_[r], &base, sizeof(uint32_t), cudaMemcpyHostToDevice);
+                if (d_p2p_qsa_flag_[r] != nullptr) cudaMemset(d_p2p_qsa_flag_[r], 0, kP2pQsaSlots * 64u);
+                if (d_p2p_qsa_pf_rdy_[r] != nullptr) cudaMemset(d_p2p_qsa_pf_rdy_[r], 0, 64);
+                if (d_p2p_qsa_pf_ack_[r] != nullptr) cudaMemset(d_p2p_qsa_pf_ack_[r], 0, 64);
             }
         }
+        qsa_pf_step_[0][0] = qsa_pf_step_[0][1] = qsa_pf_step_[1][0] = qsa_pf_step_[1][1] = 0;
         cudaSetDevice(prev_dev);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1093,6 +1232,69 @@ void TpComm::allreduce_add_large(float* local_buf, int64_t n_elems, uint32_t& st
                 local_buf + off, m_buf_[rank][1 - rank] + slot_off, chunk);
         }
         off += chunk;
+    }
+}
+
+void TpComm::p2p_push_qsa_sel_dec(const int32_t* src, int slot, int dst_off_ints, int n_ints,
+                                  uint32_t sig_val, int rank, void* stream) {
+    if (!p2p_qsa_ready() || src == nullptr || n_ints <= 0 || slot < 0 || (size_t) slot >= kP2pQsaSlots) return;
+    const int peer = 1 - rank;
+    int32_t* peer_dst = d_p2p_qsa_sel_[peer] + (size_t) slot * kP2pQsaSelInts + (size_t) dst_off_ints;
+    volatile uint32_t* peer_flag = d_p2p_qsa_flag_[peer] + (size_t) slot * 16u;
+    tp_qsa_push_sel_dec_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(src, peer_dst, n_ints, peer_flag, sig_val);
+}
+
+void TpComm::p2p_recv_qsa_sel_dec(int32_t* dst, int slot, int src_off_ints, int n_ints,
+                                  uint32_t wait_val, bool reset_after, int rank, void* stream) {
+    if (!p2p_qsa_ready() || dst == nullptr || n_ints <= 0 || slot < 0 || (size_t) slot >= kP2pQsaSlots) return;
+    const int32_t* my_src = d_p2p_qsa_sel_[rank] + (size_t) slot * kP2pQsaSelInts + (size_t) src_off_ints;
+    volatile uint32_t* my_flag = d_p2p_qsa_flag_[rank] + (size_t) slot * 16u;
+    tp_qsa_recv_sel_dec_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(
+        my_src, dst, n_ints, my_flag, wait_val, reset_after ? 1 : 0);
+}
+
+void TpComm::p2p_push_qsa_sel_pf(const int32_t* src, int64_t n_ints, int rank, void* stream) {
+    if (!p2p_qsa_ready() || d_p2p_qsa_pf_sel_[0] == nullptr || src == nullptr || n_ints <= 0) return;
+    const int ring_slots = kP2pQsaPfRingSlots;
+    const size_t slot_bytes = kP2pQsaPfSlotBytes;
+    const int64_t slot_ints = (int64_t) (slot_bytes / sizeof(int32_t));
+    const int peer = 1 - rank;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    for (int64_t off = 0; off < n_ints; off += slot_ints) {
+        const int64_t chunk = (n_ints - off < slot_ints) ? (n_ints - off) : slot_ints;
+        const uint32_t step = ++qsa_pf_step_[rank][rank];
+        if (step > (uint32_t) ring_slots) {
+            tp_wait_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[rank], step - (uint32_t) ring_slots);
+        }
+        uint8_t* peer_slot = reinterpret_cast<uint8_t*>(d_p2p_qsa_pf_sel_[peer]) +
+                             (size_t) ((step - 1u) & (uint32_t) (ring_slots - 1)) * slot_bytes;
+        const size_t nbytes = (size_t) chunk * sizeof(int32_t);
+        const size_t n16 = (nbytes + 15u) >> 4;
+        const int blocks = (int) ((n16 + 255u) / 256u < 512u ? (n16 + 255u) / 256u : 512u);
+        tp_push_bytes_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
+            reinterpret_cast<const uint8_t*>(src + off), peer_slot, nbytes);
+        tp_signal_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_rdy_[peer], step);
+    }
+}
+
+void TpComm::p2p_recv_qsa_sel_pf(int32_t* dst, int64_t n_ints, int rank, void* stream) {
+    if (!p2p_qsa_ready() || d_p2p_qsa_pf_sel_[0] == nullptr || dst == nullptr || n_ints <= 0) return;
+    const int ring_slots = kP2pQsaPfRingSlots;
+    const size_t slot_bytes = kP2pQsaPfSlotBytes;
+    const int64_t slot_ints = (int64_t) (slot_bytes / sizeof(int32_t));
+    const int peer = 1 - rank;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    for (int64_t off = 0; off < n_ints; off += slot_ints) {
+        const int64_t chunk = (n_ints - off < slot_ints) ? (n_ints - off) : slot_ints;
+        const uint32_t step = ++qsa_pf_step_[rank][peer];
+        tp_wait_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_rdy_[rank], step);
+        const int32_t* my_slot = reinterpret_cast<const int32_t*>(
+            reinterpret_cast<const uint8_t*>(d_p2p_qsa_pf_sel_[rank]) +
+            (size_t) ((step - 1u) & (uint32_t) (ring_slots - 1)) * slot_bytes);
+        const int64_t n4 = (chunk + 3) >> 2;
+        const int blocks = (int) ((n4 + 255) / 256 < 512 ? (n4 + 255) / 256 : 512);
+        tp_copy_i32_local_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(my_slot, dst + off, chunk);
+        tp_signal_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[peer], step);
     }
 }
 

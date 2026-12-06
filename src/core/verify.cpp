@@ -2107,6 +2107,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n >= 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
+                const bool p2p_qsa_idx = !batch_rec_ && tp_ != nullptr && tp_->p2p_qsa_ready() &&
+                                         strata::core::qsa_tp_idx_split_active_on_current_dev() &&
+                                         (size_t) (MT * cap_) <= TpComm::kP2pQsaSelInts;
+                const bool own_idx = !p2p_qsa_idx || !st.idx_peer_owned;
+                const int qsa_slot = (int) ((qi >> 1) & (int64_t) (TpComm::kP2pQsaSlots - 1u));
+                const uint32_t qsa_sig = (uint32_t) (grp + 1);
+                const bool qsa_last_grp = (grp + 1 == G);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
@@ -2118,10 +2125,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
-                    fork(1);
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                              IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    if (own_idx) {
+                        fork(1);
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                  IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    }
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -2284,13 +2293,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     return true;
                 };
-                if (sidem) {
+                if (sidem && own_idx) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     idx_key(side_);
                     idx_snap(side_);
                     if (tree_fork_rec_ == 0) idx_append(side_);
                     idx_query(side_);
                     idx_select(side_);
+                    if (p2p_qsa_idx)
+                        tp_->p2p_push_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
+                                                  n * (int) cap_, qsa_sig, tp_rank_, side_);
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
@@ -2302,7 +2314,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
-                if (!sidem) idx_key(cs);
+                if (!sidem && own_idx) idx_key(cs);
                 stamp(l, 7, grp);
                 if (wk->native_type == wv->native_type &&
                     (!g_mmvq_il() || !strata::kernels::native_mmvq_il_supported(wk->native_type, n, (int) (NKV * HD))) &&
@@ -2323,7 +2335,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
-                if (!sidem) idx_snap(cs);
+                if (!sidem && own_idx) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -2371,13 +2383,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
-                if (!sidem && tree_fork_rec_ == 0) idx_append(cs);
+                if (!sidem && own_idx && tree_fork_rec_ == 0) idx_append(cs);
                 stamp(l, 9, grp);
                 if (qbr) {
-                    join(1);   // the indexer query, for the block scores
+                    if (own_idx) join(1);   // the indexer query, for the block scores
                 } else {
                     if (!side_proj && !q_chain(cs)) return false;
-                    if (!sidem) idx_query(cs);
+                    if (!sidem && own_idx) idx_query(cs);
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
@@ -2460,10 +2472,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               attn_ + t * NH * HD, 1, cs);
                     }
                 } else {
-                if (!sidem) idx_select(cs);
-                else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
-                    err = "verify: the indexer's branch could not join";
-                    return false;
+                if (own_idx) {
+                    if (!sidem) {
+                        idx_select(cs);
+                        if (p2p_qsa_idx)
+                            tp_->p2p_push_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
+                                                      n * (int) cap_, qsa_sig, tp_rank_, cs);
+                    } else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                        err = "verify: the indexer's branch could not join";
+                        return false;
+                    }
+                } else {
+                    tp_->p2p_recv_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
+                                              n * (int) cap_, qsa_sig, qsa_last_grp, tp_rank_, cs);
                 }
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
@@ -3597,27 +3618,35 @@ bool Verifier::capture_commit(std::string& err) {
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
         if (commit_batch && ok && !g_no_batch_kv) {
-            QsaIndexerLayers il;
+            QsaIndexerLayers il{};
             int nq = 0;
-            int64_t mc = -1;
+            int64_t mc = -1, first_qi = -1, prev_qi = -1, qi_step = 0;
             bool fits = true;
             for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; fits = false; break; }
                 const QsaState& st = ss.qsa_states[qi];
+                if (st.idx_peer_owned) { ++qi; continue; }
                 if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { fits = false; break; }
+                if (first_qi < 0) first_qi = qi;
+                else if (qi_step == 0) qi_step = qi - prev_qi;
+                else if (qi - prev_qi != qi_step) { fits = false; break; }
+                prev_qi = qi;
                 mc = st.max_cells;
                 il.gamma[nq] = (const float*) wikn->data;
                 il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
                 il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
                 il.block_pos[nq] = st.idx_block_pos;
-                il.pooled_f16 = st.idx_pooled_f16;
+                if (nq == 0) il.pooled_f16 = st.idx_pooled_f16;
                 ++nq;
                 ++qi;
             }
-            if (ok && fits && nq > 0) {
-                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
+            if (ok && fits && nq == 0) {
+                qsa_batched = true;
+            } else if (ok && fits && nq > 0 && first_qi >= 0) {
+                const int64_t rstride = (qi_step > 0 ? qi_step : 1) * MT * ID;
+                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) first_qi * MT * ID, rstride, commit_ + 2, 1,
                                                        (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), gdn_s,
                                                        commit_ + 2 + MT);
                 qsa_batched = true;
@@ -3649,6 +3678,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++gdn_index;
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
+                if (st.idx_peer_owned) { ++qsa_index; continue; }
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, gdn_s);
