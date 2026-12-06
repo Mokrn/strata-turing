@@ -36,6 +36,9 @@ public:
                               uint32_t wait_val, bool reset_after, int rank, void* stream);
     void p2p_push_qsa_sel_pf(const int32_t* src, int64_t n_ints, int rank, void* stream);
     void p2p_recv_qsa_sel_pf(int32_t* dst, int64_t n_ints, int rank, void* stream);
+    bool p2p_gather_logits_rank0(const float* logits0_dev, const float* logits1_dev,
+                                 int T, int64_t half0, int64_t half1, int64_t full_vocab,
+                                 float* full_logits_dev0, void* stream0, void* stream1);
 
 private:
     bool ensure_pipe(int rank);
@@ -59,6 +62,8 @@ private:
     uint32_t* d_p2p_qsa_pf_rdy_[2] = {nullptr, nullptr};
     uint32_t* d_p2p_qsa_pf_ack_[2] = {nullptr, nullptr};
     uint32_t qsa_pf_step_[2][2] = {{0, 0}, {0, 0}};
+    uint32_t* d_p2p_logits_flag_[2] = {nullptr, nullptr};
+    uint32_t logits_step_ = 0;
 
     void* d_tx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     void* d_rx_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};

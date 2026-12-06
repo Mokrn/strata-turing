@@ -689,6 +689,41 @@ __global__ void tp_wait_flag_kernel(volatile uint32_t* __restrict__ flag, uint32
 #endif
 }
 
+__global__ void tp_push_logits_f32_kernel(const float* __restrict__ src,
+                                          float* __restrict__ peer_dst,
+                                          int64_t n_elems) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n4 = n_elems >> 2;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(peer_dst);
+    for (int64_t i = tid; i < n4; i += stride) store_wt_u4(d4 + i, s4[i]);
+    for (int64_t i = (n4 << 2) + tid; i < n_elems; i += stride) *(volatile float*) (peer_dst + i) = src[i];
+}
+
+__global__ void tp_scatter_logits_2d_kernel(const float* __restrict__ src,
+                                            float* __restrict__ dst,
+                                            int T,
+                                            int64_t src_cols,
+                                            int64_t dst_stride,
+                                            int64_t dst_col_off) {
+    const int row = blockIdx.y;
+    if (row >= T) return;
+    const float* s = src + (size_t) row * (size_t) src_cols;
+    float* d = dst + (size_t) row * (size_t) dst_stride + (size_t) dst_col_off;
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n4 = src_cols >> 2;
+    if ((((uintptr_t) s | (uintptr_t) d) & 15u) == 0) {
+        const float4* s4 = reinterpret_cast<const float4*>(s);
+        float4* d4 = reinterpret_cast<float4*>(d);
+        for (int64_t i = tid; i < n4; i += stride) d4[i] = s4[i];
+        for (int64_t i = (n4 << 2) + tid; i < src_cols; i += stride) d[i] = s[i];
+    } else {
+        for (int64_t i = tid; i < src_cols; i += stride) d[i] = s[i];
+    }
+}
+
 __global__ void tp_push_bytes_kernel(const uint8_t* __restrict__ src,
                                      uint8_t* __restrict__ peer_dst,
                                      size_t n_bytes) {
@@ -810,6 +845,7 @@ void TpComm::release_pipe() {
         if (d_p2p_qsa_pf_sel_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_sel_[r]); d_p2p_qsa_pf_sel_[r] = nullptr; }
         if (d_p2p_qsa_pf_rdy_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_rdy_[r]); d_p2p_qsa_pf_rdy_[r] = nullptr; }
         if (d_p2p_qsa_pf_ack_[r] != nullptr) { cudaFree(d_p2p_qsa_pf_ack_[r]); d_p2p_qsa_pf_ack_[r] = nullptr; }
+        if (d_p2p_logits_flag_[r] != nullptr) { cudaFree(d_p2p_logits_flag_[r]); d_p2p_logits_flag_[r] = nullptr; }
         for (int b = 0; b < 2; ++b) {
             if (d_p2p_tx_[r][b] != nullptr) { cudaFree(d_p2p_tx_[r][b]); d_p2p_tx_[r][b] = nullptr; }
             if (d_tx_[r][b] != nullptr) { cudaFree(d_tx_[r][b]); d_tx_[r][b] = nullptr; }
@@ -933,6 +969,12 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                         cudaMemset(d_p2p_qsa_pf_sel_[r], 0, qsa_pf_bytes);
                         cudaMemset(d_p2p_qsa_pf_rdy_[r], 0, 64);
                         cudaMemset(d_p2p_qsa_pf_ack_[r], 0, 64);
+                        if (cudaMalloc((void**) &d_p2p_logits_flag_[r], 64) == cudaSuccess) {
+                            cudaMemset(d_p2p_logits_flag_[r], 0, 64);
+                        } else {
+                            (void) cudaGetLastError();
+                            d_p2p_logits_flag_[r] = nullptr;
+                        }
                     } else {
                         (void) cudaGetLastError();
                         if (d_p2p_qsa_sel_[r]) { cudaFree(d_p2p_qsa_sel_[r]); d_p2p_qsa_sel_[r] = nullptr; }
@@ -1296,6 +1338,45 @@ void TpComm::p2p_recv_qsa_sel_pf(int32_t* dst, int64_t n_ints, int rank, void* s
         tp_copy_i32_local_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(my_slot, dst + off, chunk);
         tp_signal_flag_kernel<<<1, 1, 0, cs>>>(d_p2p_qsa_pf_ack_[peer], step);
     }
+}
+
+bool TpComm::p2p_gather_logits_rank0(const float* logits0_dev, const float* logits1_dev,
+                                     int T, int64_t half0, int64_t half1, int64_t full_vocab,
+                                     float* full_logits_dev0, void* stream0, void* stream1) {
+    if (!p2p_ || T <= 0 || half0 <= 0 || half1 <= 0 ||
+        d_p2p_tx_[0][0] == nullptr || d_p2p_logits_flag_[0] == nullptr ||
+        logits0_dev == nullptr || logits1_dev == nullptr || full_logits_dev0 == nullptr)
+        return false;
+    const size_t peer_bytes = (size_t) T * (size_t) half1 * sizeof(float);
+    const size_t tx_cap = (size_t) kP2pPipeElems * sizeof(uint16_t);
+    if (peer_bytes > tx_cap) return false;
+    const uint32_t cur_step = ++logits_step_;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    {
+        cudaSetDevice(dev_[1]);
+        const cudaStream_t cs1 = (cudaStream_t) stream1;
+        const int64_t n_elems = (int64_t) T * half1;
+        const int64_t n4 = (n_elems + 3) >> 2;
+        const int blocks = (int) ((n4 + 255) / 256 < 256 ? (n4 + 255) / 256 : 256);
+        tp_push_logits_f32_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs1>>>(
+            logits1_dev, reinterpret_cast<float*>(d_p2p_tx_[0][0]), n_elems);
+        tp_signal_flag_kernel<<<1, 1, 0, cs1>>>(d_p2p_logits_flag_[0], cur_step);
+        (void) cudaStreamQuery(cs1);
+    }
+    {
+        cudaSetDevice(dev_[0]);
+        const cudaStream_t cs0 = (cudaStream_t) stream0;
+        const int bx0 = (int) (((half0 >> 2) + 255) / 256 < 128 ? ((half0 >> 2) + 255) / 256 : 128);
+        tp_scatter_logits_2d_kernel<<<dim3((unsigned) (bx0 > 0 ? bx0 : 1), (unsigned) T), 256, 0, cs0>>>(
+            logits0_dev, full_logits_dev0, T, half0, full_vocab, 0);
+        tp_wait_flag_kernel<<<1, 1, 0, cs0>>>(d_p2p_logits_flag_[0], cur_step);
+        const int bx1 = (int) (((half1 >> 2) + 255) / 256 < 128 ? ((half1 >> 2) + 255) / 256 : 128);
+        tp_scatter_logits_2d_kernel<<<dim3((unsigned) (bx1 > 0 ? bx1 : 1), (unsigned) T), 256, 0, cs0>>>(
+            reinterpret_cast<const float*>(d_p2p_tx_[0][0]), full_logits_dev0, T, half1, full_vocab, half0);
+    }
+    cudaSetDevice(prev_dev);
+    return true;
 }
 
 }  // namespace strata::core

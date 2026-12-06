@@ -1553,6 +1553,16 @@ float* Verifier::ensure_full_logits_dev(int T) {
             return nullptr;
         }
     }
+    static const bool head_p2p = [] {
+        const char* v = std::getenv("STRATA_TP_HEAD_P2P");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (head_p2p && tp_ != nullptr && tp_peer_ != nullptr &&
+        tp_->p2p_gather_logits_rank0(head_logits_, tp_peer_->head_logits_, T,
+                                     head_local_n_, tp_peer_->head_local_n_, n_vocab_,
+                                     full_logits_dev_, cs_, tp_peer_->cs_)) {
+        return full_logits_dev_;
+    }
     if ((int64_t) full_logits_host_.size() < (int64_t) T * n_vocab_)
         full_logits_host_.resize((size_t) T * (size_t) n_vocab_);
     if (!copy_full_logits_host(T, full_logits_host_.data())) return nullptr;
