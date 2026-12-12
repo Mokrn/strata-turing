@@ -1554,23 +1554,19 @@ float* Verifier::ensure_full_logits_dev(int T) {
             return nullptr;
         }
     }
-    static const bool head_p2p = [] {
-        const char* v = std::getenv("STRATA_TP_HEAD_P2P");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    if (head_p2p && tp_ != nullptr && tp_peer_ != nullptr &&
-        tp_->p2p_gather_logits_rank0(head_logits_, tp_peer_->head_logits_, T,
-                                     head_local_n_, tp_peer_->head_local_n_, n_vocab_,
-                                     full_logits_dev_, cs_, tp_peer_->cs_)) {
-        return full_logits_dev_;
-    }
-    if ((int64_t) full_logits_host_.size() < (int64_t) T * n_vocab_)
-        full_logits_host_.resize((size_t) T * (size_t) n_vocab_);
-    if (!copy_full_logits_host(T, full_logits_host_.data())) return nullptr;
-    if (cudaMemcpyAsync(full_logits_dev_, full_logits_host_.data(), (size_t) T * (size_t) n_vocab_ * sizeof(float),
-                        cudaMemcpyHostToDevice, cs_) != cudaSuccess)
-        return nullptr;
-    return full_logits_dev_;
+    const bool ok = TpComm::gather_logits_rank0(
+        tp_, head_logits_, tp_peer_ != nullptr ? tp_peer_->head_logits_ : nullptr, T,
+        head_local_n_, tp_peer_ != nullptr ? tp_peer_->head_local_n_ : 0, n_vocab_,
+        full_logits_dev_, cs_, tp_peer_ != nullptr ? tp_peer_->cs_ : nullptr,
+        [&]() -> bool {
+            if ((int64_t) full_logits_host_.size() < (int64_t) T * n_vocab_)
+                full_logits_host_.resize((size_t) T * (size_t) n_vocab_);
+            if (!copy_full_logits_host(T, full_logits_host_.data())) return false;
+            return cudaMemcpyAsync(full_logits_dev_, full_logits_host_.data(),
+                                   (size_t) T * (size_t) n_vocab_ * sizeof(float),
+                                   cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+        });
+    return ok ? full_logits_dev_ : nullptr;
 }
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
@@ -1623,7 +1619,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
-    uint32_t tp_step = 0;
+    TpStepCursor tp_cursor(tp_, tp_rank_);
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1 (+ partial residency with STRATA_FUSE_HITS=1 or TP1 zeroed parts_): gate/scale fusion
     auto lfuse_on = [&](int n) {
@@ -2071,7 +2067,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 if (tp_ != nullptr)
-                    tp_->allreduce_add(bo_ + tb * N, (int) (n * N), ++tp_step, tp_rank_, cs);
+                    tp_cursor.allreduce_add(bo_ + tb * N, (int) (n * N), cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -2118,13 +2114,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n >= 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
-                const bool p2p_qsa_idx = !batch_rec_ && tp_ != nullptr && tp_->p2p_qsa_ready() &&
-                                         strata::core::qsa_tp_idx_split_active_on_current_dev() &&
-                                         (size_t) (MT * cap_) <= TpComm::kP2pQsaSelInts;
-                const bool own_idx = !p2p_qsa_idx || !st.idx_peer_owned;
-                const int qsa_slot = (int) ((qi >> 1) & (int64_t) (TpComm::kP2pQsaSlots - 1u));
-                const uint32_t qsa_sig = (uint32_t) (grp + 1);
-                const bool qsa_last_grp = (grp + 1 == G);
+                const TpQsaExchange qsa_x = TpQsaExchange::for_decode(
+                    tp_, tp_rank_, !batch_rec_ && strata::core::qsa_tp_idx_split_active_on_current_dev(),
+                    st.idx_peer_owned, qi, grp, G, (size_t) (MT * cap_));
+                const bool own_idx = qsa_x.owns_indexer();
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
@@ -2311,9 +2304,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (tree_fork_rec_ == 0) idx_append(side_);
                     idx_query(side_);
                     idx_select(side_);
-                    if (p2p_qsa_idx)
-                        tp_->p2p_push_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
-                                                  n * (int) cap_, qsa_sig, tp_rank_, side_);
+                    qsa_x.push_decode(sel_ + (size_t) tb * cap_, tb * (int) cap_, n * (int) cap_, side_);
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
@@ -2451,16 +2442,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (own_idx) {
                     if (!sidem) {
                         idx_select(cs);
-                        if (p2p_qsa_idx)
-                            tp_->p2p_push_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
-                                                      n * (int) cap_, qsa_sig, tp_rank_, cs);
+                        qsa_x.push_decode(sel_ + (size_t) tb * cap_, tb * (int) cap_, n * (int) cap_, cs);
                     } else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
                 } else {
-                    tp_->p2p_recv_qsa_sel_dec(sel_ + (size_t) tb * cap_, qsa_slot, tb * (int) cap_,
-                                              n * (int) cap_, qsa_sig, qsa_last_grp, tp_rank_, cs);
+                    qsa_x.recv_decode(sel_ + (size_t) tb * cap_, tb * (int) cap_, n * (int) cap_, cs);
                 }
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
@@ -2501,7 +2489,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
                 if (tp_ != nullptr)
-                    tp_->allreduce_add(bo_ + tb * N, (int) (n * N), ++tp_step, tp_rank_, cs);
+                    tp_cursor.allreduce_add(bo_ + tb * N, (int) (n * N), cs);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -2963,7 +2951,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         if (tp_ != nullptr)
-            tp_->allreduce_add(bo_ + tb * N, (int) (n * N), ++tp_step, tp_rank_, cs);
+            tp_cursor.allreduce_add(bo_ + tb * N, (int) (n * N), cs);
         stamp(l, 24, grp);
         if (tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of

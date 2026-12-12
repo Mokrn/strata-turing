@@ -412,6 +412,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_storage_test COMMAND qsa_storage_test)
     set_tests_properties(qsa_storage_test PROPERTIES TIMEOUT 30
                          ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
+    add_executable(tp_comm_test tests/core/tp_comm_test.cpp)
+    target_link_libraries(tp_comm_test PRIVATE strata_engine)
+    add_test(NAME tp_comm_test COMMAND tp_comm_test)
+    set_tests_properties(tp_comm_test PROPERTIES TIMEOUT 30
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
   endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)

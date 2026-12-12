@@ -4081,7 +4081,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
-    uint32_t tp_step = 0;
+    core::TpStepCursor tp_cursor(m.tp, m.tp_rank);
     const size_t tp_mask_bytes = (size_t) g.n_layers * (size_t) g.n_expert;
     // TP2 prefill non-resident split (per-chunk):
     // - When cpu_share is active on rank 0 (!stream_all): rank 0 + CPU takes STRATA_TP2_PF_R0_PCT (default 60%).
@@ -5092,7 +5092,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
-                        if (m.tp != nullptr) m.tp->allreduce_add_large(m.bo, T * N, tp_step, m.tp_rank, m.cs);
+                        tp_cursor.allreduce_add_large(m.bo, T * N, m.cs);
                     }
                     ++gdn_index;
                     if (kva_state_only) {
@@ -5114,9 +5114,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    const bool p2p_qsa_idx = m.tp != nullptr && m.tp->p2p_qsa_ready() &&
-                                             (st.idx_peer_owned || core::qsa_tp_idx_split_active_on_current_dev());
-                    const bool own_idx = !p2p_qsa_idx || !st.idx_peer_owned;
+                    const core::TpQsaExchange qsa_x = core::TpQsaExchange::for_prefill(
+                        m.tp, m.tp_rank, core::qsa_tp_idx_split_active_on_current_dev(), st.idx_peer_owned);
+                    const bool own_idx = qsa_x.owns_indexer();
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
@@ -5256,7 +5256,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         if (!own_idx) {
-                            m.tp->p2p_recv_qsa_sel_pf(m.sel_ids + t0 * m.cap, nb * m.cap, m.tp_rank, m.cs);
+                            qsa_x.recv_prefill(m.sel_ids + t0 * m.cap, nb * m.cap, m.cs);
                             continue;
                         }
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -5280,8 +5280,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_f16);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
-                        if (p2p_qsa_idx)
-                            m.tp->p2p_push_qsa_sel_pf(m.sel_ids + t0 * m.cap, nb * m.cap, m.tp_rank, m.cs);
+                        qsa_x.push_prefill(m.sel_ids + t0 * m.cap, nb * m.cap, m.cs);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
@@ -5464,7 +5463,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a, g_nh);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
-                    if (m.tp != nullptr) m.tp->allreduce_add_large(m.bo, T * N, tp_step, m.tp_rank, m.cs);
+                    tp_cursor.allreduce_add_large(m.bo, T * N, m.cs);
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -7346,7 +7345,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                     use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
-                    if (m.tp != nullptr) m.tp->allreduce_add_large(m.bo, T * N, tp_step, m.tp_rank, m.cs);
+                    tp_cursor.allreduce_add_large(m.bo, T * N, m.cs);
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
                         cudaStreamSynchronize(m.cs);
