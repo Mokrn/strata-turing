@@ -61,6 +61,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/expert_pool.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
@@ -736,7 +737,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     return true;
 }
 
-struct AdaptSwapItem { float gain; int32_t layer, in, out; };
+using AdaptSwapItem = strata::core::AdaptSwapItem;
 
 template <class ExcludeFn>
 void tp2_plan_balanced_swaps(
@@ -744,76 +745,9 @@ void tp2_plan_balanced_swaps(
         int64_t n_layers, int64_t n_expert, float min_gain, int adapt_swaps,
         std::vector<uint8_t>* fetch_avail, const strata::core::ExpertSource* srcp, int fetch_admit,
         std::vector<AdaptSwapItem>& swaps0, std::vector<AdaptSwapItem>& swaps1, ExcludeFn&& extra_excl) {
-    swaps0.clear();
-    swaps1.clear();
-    thread_local std::vector<std::pair<float, int32_t>> cand, v0, v1;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        const bool fetched = fetch_admit == 2 && fetch_avail != nullptr && !fetch_avail->empty() && (*fetch_avail)[(size_t) l];
-        if (fetch_avail != nullptr && !fetch_avail->empty()) (*fetch_avail)[(size_t) l] = 0;
-        cand.clear();
-        v0.clear();
-        v1.clear();
-        float h0 = 0.0f, h1 = 0.0f;
-        const float* u = usage.data() + l * n_expert;
-        const int32_t* r0 = res0.data() + l * n_expert;
-        const int32_t* r1 = res1.data() + l * n_expert;
-        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
-            if (r0[e] < 0 && r1[e] < 0) {
-                static const float min_u = [] {
-                    const char* v = std::getenv("STRATA_ADAPT_MIN_U");
-                    return (v != nullptr && v[0] != '\0') ? (float) std::atof(v) : 2.0f;
-                }();
-                if (u[e] >= min_u && !extra_excl(l, e) && !(fetched && srcp != nullptr && srcp->pinned(l, e)))
-                    cand.emplace_back(u[e], e);
-            } else if (r0[e] >= 0) {
-                v0.emplace_back(u[e], e);
-                h0 += u[e];
-            } else {
-                v1.emplace_back(u[e], e);
-                h1 += u[e];
-            }
-        }
-        if (cand.empty() || (v0.empty() && v1.empty())) continue;
-        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::sort(v0.begin(), v0.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        std::sort(v1.begin(), v1.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        // Balance active heat ~47% CUDA0 / ~53% CUDA1 per layer (slot share plus CUDA0 shared/dense work)
-        const float w0 = 0.96f * (float) v0.size();
-        const float w1 = (float) v1.size();
-        const float target0 = (w0 + w1 > 0.0f) ? (w0 / (w0 + w1)) : 0.47f;
-        size_t i0 = 0, i1 = 0;
-        for (size_t ci = 0; ci < cand.size(); ++ci) {
-            const float u_in = cand[ci].first;
-            const int32_t e_in = cand[ci].second;
-            const float g0 = i0 < v0.size() ? (u_in - v0[i0].first) : -1e9f;
-            const float g1 = i1 < v1.size() ? (u_in - v1[i1].first) : -1e9f;
-            const bool ok0 = g0 >= min_gain;
-            const bool ok1 = g1 >= min_gain;
-            if (!ok0 && !ok1) break;
-            bool pick1 = false;
-            if (!ok0) pick1 = true;
-            else if (!ok1) pick1 = false;
-            else {
-                const float frac0 = h0 / (h0 + h1 + 1.0f);
-                const float edge1 = (g1 - g0) + 16.0f * (frac0 - target0);
-                pick1 = edge1 > 0.0f;
-            }
-            if (pick1) {
-                swaps1.push_back({g1, (int32_t) l, e_in, v1[i1].second});
-                h1 += g1;
-                ++i1;
-            } else {
-                swaps0.push_back({g0, (int32_t) l, e_in, v0[i0].second});
-                h0 += g0;
-                ++i0;
-            }
-        }
-    }
-    auto cmp_gain = [](const AdaptSwapItem& a, const AdaptSwapItem& b) { return a.gain > b.gain; };
-    std::sort(swaps0.begin(), swaps0.end(), cmp_gain);
-    if ((int) swaps0.size() > adapt_swaps) swaps0.resize((size_t) adapt_swaps);
-    std::sort(swaps1.begin(), swaps1.end(), cmp_gain);
-    if ((int) swaps1.size() > adapt_swaps) swaps1.resize((size_t) adapt_swaps);
+    strata::core::expert_pool::plan_tp2_balanced_swaps(
+        usage, res0, res1, n_layers, n_expert, min_gain, adapt_swaps,
+        fetch_avail, srcp, fetch_admit, swaps0, swaps1, std::forward<ExcludeFn>(extra_excl));
 }
 
 template <class ExcludeFn>
@@ -834,36 +768,9 @@ bool tp2_peer_adapt(
     if (pre_swaps1 != nullptr) {
         swaps1 = *pre_swaps1;
     } else {
-        std::vector<uint8_t> pend0_in((size_t) (n_layers * n_expert), 0);
-        for (const auto& pr : pend0)
-            if (pr.first >= 0 && (size_t) pr.first < pend0_in.size()) pend0_in[(size_t) pr.first] = 1;
-        std::vector<std::pair<float, int32_t>> cand, vict;
-        for (int64_t l = 0; l < n_layers; ++l) {
-            cand.clear();
-            vict.clear();
-            const float* u = usage.data() + l * n_expert;
-            const int32_t* r0 = res0.data() + l * n_expert;
-            const int32_t* r1 = res1.data() + l * n_expert;
-            const uint8_t* p0 = pend0_in.data() + l * n_expert;
-            for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
-                if (r1[e] < 0) {
-                    if (u[e] >= 2.0f && r0[e] < 0 && !p0[e] && !extra_excl(l, e)) cand.emplace_back(u[e], e);
-                } else {
-                    vict.emplace_back(u[e], e);
-                }
-            }
-            if (cand.empty() || vict.empty()) continue;
-            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            const size_t nc = std::min(cand.size(), vict.size());
-            std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                              [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (size_t i = 0; i < nc; ++i) {
-                if (cand[i].first < vict[i].first + min_gain) break;
-                swaps1.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-            }
-        }
-        std::sort(swaps1.begin(), swaps1.end(), [](const Swap1& a, const Swap1& b) { return a.gain > b.gain; });
-        if ((int) swaps1.size() > adapt_swaps) swaps1.resize((size_t) adapt_swaps);
+        strata::core::expert_pool::plan_peer_swaps(
+            usage, res0, res1, pend0, n_layers, n_expert, min_gain, adapt_swaps,
+            swaps1, std::forward<ExcludeFn>(extra_excl));
     }
     if (!resident_stage_swaps(src, res1, n_expert, swaps1,
                               [&](int64_t) -> SwapHome { return {&cache1, st1, dev1}; }))
@@ -20617,22 +20524,13 @@ int main(int argc, char** argv) {
             if (!cancelled && pf_prewarm_on && pf_prewarm_swaps > 0 && pf_gpu_toks >= 64 &&
                 o.adapt_swaps > 0 && !drive.d.usage.empty() && !pf_gpu_heat.empty() && !all_experts_resident) {
                 const auto t_pw0 = Clock::now();
-                apply_pending(true);
-                const float scale = 18.0f / (float) pf_gpu_toks;
-                const size_t n_u = std::min(drive.d.usage.size(), pf_gpu_heat.size());
-                for (size_t i = 0; i < n_u; ++i)
-                    drive.d.usage[i] = drive.d.usage[i] * 0.72f + pf_gpu_heat[i] * scale;
-                const int saved_swaps = o.adapt_swaps;
-                const int64_t sw0 = adapt_nswaps;
-                o.adapt_swaps = std::max(o.adapt_swaps, pf_prewarm_swaps);
-                const bool pw_ok = adapt();
-                o.adapt_swaps = saved_swaps;
-                if (pw_ok) apply_pending(true);
-                const int64_t promoted = adapt_nswaps - sw0;
+                strata::core::expert_pool::blend_prefill_heat(drive.d.usage, pf_gpu_heat, pf_gpu_toks);
+                const auto pw = strata::core::expert_pool::run_boosted_rebalance(
+                    o.adapt_swaps, pf_prewarm_swaps, adapt_nswaps, adapt, apply_pending);
                 const double pw_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pw0).count();
-                if (promoted > 0)
+                if (pw.promoted > 0)
                     std::fprintf(stderr, "strata serve: prefill pre-warm: %lld prompt tok -> %lld hot experts promoted in %.1f ms\n",
-                                 (long long) pf_gpu_toks, (long long) promoted, pw_ms);
+                                 (long long) pf_gpu_toks, (long long) pw.promoted, pw_ms);
             }
             tr("prompt done (slots refilled)");
             if (il_parts > 0)
@@ -22633,28 +22531,18 @@ int main(int argc, char** argv) {
                     if (!clean.empty()) rolling_sfx->commit_turn(clean.data(), clean.size());
                 }
             }
-            static const int adapt_idle_swaps = [] {
-                const char* e = std::getenv("STRATA_ADAPT_IDLE_SWAPS");
-                return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
-            }();
+            const int adapt_idle_swaps = strata::core::expert_pool::adapt_idle_swaps_env();
             if (adapt_idle_swaps > 0 && admit_slot < 0 && !cancelled && produced_n >= 16 &&
                 o.adapt_every > 0 && o.adapt_swaps > 0 && !drive.d.usage.empty() && !all_experts_resident) {
                 const auto t_id0 = Clock::now();
                 if (ajob) (void) adapt_tick(true);
-                apply_pending(true);
-                const int saved_swaps = o.adapt_swaps;
-                const int64_t sw0 = adapt_nswaps;
-                o.adapt_swaps = a_arena
-                    ? std::max(o.adapt_swaps, adapt_idle_swaps)
-                    : std::max(o.adapt_swaps, std::min(adapt_idle_swaps, 96));
-                const bool id_ok = adapt();
-                o.adapt_swaps = saved_swaps;
-                if (id_ok) apply_pending(true);
-                const int64_t promoted = adapt_nswaps - sw0;
+                const int cap = strata::core::expert_pool::idle_rebalance_cap(o.adapt_swaps, adapt_idle_swaps, a_arena);
+                const auto id = strata::core::expert_pool::run_boosted_rebalance(
+                    o.adapt_swaps, cap, adapt_nswaps, adapt, apply_pending);
                 const double id_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_id0).count();
-                if (promoted > 0)
+                if (id.promoted > 0)
                     std::fprintf(stderr, "strata serve: idle post-turn rebalance: %lld hot experts promoted in %.1f ms\n",
-                                 (long long) promoted, id_ms);
+                                 (long long) id.promoted, id_ms);
             }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
