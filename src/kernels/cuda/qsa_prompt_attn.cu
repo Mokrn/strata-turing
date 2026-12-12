@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_sm_policy.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -2523,28 +2524,23 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if defined(STRATA_HIP_GFX906)
         return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #endif
-        static int cc[64] = {};
+        static qsa_sm::QsaPromptAttnProfile prof[64] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-        if (cc[dev] == 0) {
+        if (prof[dev].effective_cc == 0) {
             int major = 0, minor = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            // STRATA_QSA_WARP=1|attn (an A/B arm): the pre-sm_80 kernels on any card that has the Turing MMA (sm_75
-            // and newer), as RTX 20 runs them.  A card below sm_75 has no m16n8k8: its builds hold a __trap() in those
-            // kernels, so forcing them there killed the engine ("prefill copy_i32: unspecified launch failure" on a
-            // Tesla P100); such a card ignores the switch and keeps the kernel it runs without it.
-            const char* w = std::getenv("STRATA_QSA_WARP");
-            const int real_cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
-            cc[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+            prof[dev] = qsa_sm::select_qsa_prompt_attn_profile(
+                strata::cc_major_of(major), strata::cc_minor_of(minor), std::getenv("STRATA_QSA_WARP"));
         }
-        if (cc[dev] < 70) return false;
-        volta = cc[dev] < 75;     // sm_70: the m8n8k4 kernel (STRATA_PA_VOLTA); STRATA_QSA_WARP=1 still forces the old one
-        turing = cc[dev] < 80;
-        t75 = cc[dev] == 75;      // a Turing card, or one run as such (STRATA_EMULATE_CC=75, STRATA_QSA_WARP=1)
+        if (!prof[dev].supported) return false;
+        volta = prof[dev].volta;
+        turing = prof[dev].turing;
+        t75 = prof[dev].t75;
     }
 #if defined(__HIPCC__)
     // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_sm_policy.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2483,37 +2484,29 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 #else
     {   // sm_80 or newer (TF32 MMA); an older card keeps the warp kernel
         static int cc_major[64] = {};
+        static int cc_minor[64] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
         if (cc_major[dev] == 0) {
-            int major = 0;
+            int major = 0, minor = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            // STRATA_QSA_WARP=1|select (an A/B arm): the pre-sm_80 kernels on any card, as RTX 20 runs them
-            const char* w = std::getenv("STRATA_QSA_WARP");
-            cc_major[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
-        }
-        if (cc_major[dev] < 8) {
-            static const int simt = [] {
-                const char* v = std::getenv("STRATA_SELECT_SIMT");
-                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
-            }();
-            static const int sm75_tc = [] {
-                const char* v = std::getenv("STRATA_SELECT_SM75_TC");
-                if (v != nullptr && v[0] != '\0') return std::atoi(v);
-                return 1;  // default ON on SM 7.5: 3xFP16 Tensor Core (FP32-level accuracy)
-            }();
-            static int cc_minor[64] = {};
-            if (cc_minor[dev] == 0) {
-                int minor = 0;
-                if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-                    cc_minor[dev] = minor + 1;
-                else cudaGetLastError();
+            if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                cudaGetLastError();
+                minor = 0;
             }
-            if (!simt && sm75_tc > 0 && nq >= 2 && cc_major[dev] == 7 && (cc_minor[dev] - 1) >= 5) {
-                const bool three_pass = (sm75_tc != 2);
+            cc_major[dev] = strata::cc_major_of(major);
+            cc_minor[dev] = minor + 1;
+        }
+        static const int simt = qsa_sm::parse_simt_env(std::getenv("STRATA_SELECT_SIMT"));
+        static const int sm75_tc = qsa_sm::parse_sm75_tc_env(std::getenv("STRATA_SELECT_SM75_TC"));
+        const qsa_sm::QsaSelectBackend backend = qsa_sm::select_qsa_scorer_backend(
+            cc_major[dev], cc_minor[dev] - 1, nq, std::getenv("STRATA_QSA_WARP"), simt, sm75_tc);
+        if (backend != qsa_sm::QsaSelectBackend::AmpereTc) {
+            if (backend == qsa_sm::QsaSelectBackend::Sm75Tc3Pass || backend == qsa_sm::QsaSelectBackend::Sm75Tc1Pass) {
+                const bool three_pass = (backend == qsa_sm::QsaSelectBackend::Sm75Tc3Pass);
                 const int smem = (three_pass ? 2 : 1) * (TC_QT * IDX_HEADS * SM75_QKC2 + SM75_NB * SM75_KKC2) * (int) sizeof(uint32_t);
                 const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
                 const int64_t per = (int64_t) SM75_NB * SM75_ITER;
@@ -2529,9 +2522,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                 if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (sm75): %s\n", cudaGetErrorString(e)); std::exit(1); }
                 return true;
             }
-            if (!simt) return false;
+            if (backend == qsa_sm::QsaSelectBackend::WarpFallback) return false;
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-            if (simt == 2) {
+            if (backend == qsa_sm::QsaSelectBackend::Simt2) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
                 static const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
                 if (tile != 2) {

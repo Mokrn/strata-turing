@@ -427,6 +427,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME expert_pool_test COMMAND expert_pool_test)
     set_tests_properties(expert_pool_test PROPERTIES TIMEOUT 30
                          ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
+    add_executable(qsa_sm_policy_test tests/core/qsa_sm_policy_test.cpp)
+    target_link_libraries(qsa_sm_policy_test PRIVATE strata_engine)
+    add_test(NAME qsa_sm_policy_test COMMAND qsa_sm_policy_test)
+    set_tests_properties(qsa_sm_policy_test PROPERTIES TIMEOUT 30
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
   endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
