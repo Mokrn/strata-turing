@@ -8,3 +8,4 @@ Shared domain terms for architecture seams and modules in `strata-turing`.
 - **TpComm**: Deep TP=2 communication module owning NVLink P2P and host-pinned ring transport (decode/prefill AllReduce, QSA Indexer selection exchange, and rank-0 logits gather with host fallback).
 - **TpStepCursor**: Lightweight per-graph-capture / per-prefill-pass cursor owned by callers to advance deterministic `TpComm` AllReduce step counters without exposing raw protocol integers.
 - **TpQsaExchange**: Value handle encapsulating TP=2 QSA Indexer split activation, local vs peer ownership, ring slot selection, split-window signal/reset protocol, and decode/prefill P2P push/recv.
+- **ConversationArchive**: High-level façade module (`conversation_archive.hpp`) consolidating session slot-to-slot state/KV transfer, atomic session file save/load, and parked-conversation pool budgets (`CompositeParkBudget`, `ParkSegmentHost`) over the low-level `conversation_*` primitives.

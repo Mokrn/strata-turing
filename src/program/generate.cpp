@@ -40,6 +40,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/conversation_archive.hpp"
 #include "strata/core/qsa_storage.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
@@ -2743,23 +2744,6 @@ private:
     size_t cap_;
     mutable std::mutex mu_;
     std::vector<ConvCheckpoint> free_;
-};
-
-/// What the conversation cache counts as the park pools' idle memory (ConversationCache::set_pool): the segment pool's resident
-/// bytes that no image uses, and the checkpoint pool's kept checkpoints.  Giving back takes the arena first (it is the cheaper to
-/// top up again), then the checkpoints.
-class ParkPoolsBudget final : public strata::core::SegmentPoolBudget {
-public:
-    ParkPoolsBudget(strata::core::SegmentPool* seg, CheckpointPool* ck) : seg_(seg), ck_(ck) {}
-    size_t idle_bytes() const override { return (seg_ ? seg_->idle_bytes() : 0) + (ck_ ? ck_->idle_bytes() : 0); }
-    size_t shrink(size_t want) override {
-        size_t given = seg_ ? seg_->shrink(want) : 0;
-        if (given < want && ck_) given += ck_->shrink(want - given);
-        return given;
-    }
-private:
-    strata::core::SegmentPool* seg_;
-    CheckpointPool* ck_;
 };
 
 /// STRATA_CKPT_THREADS: runs job(0) on the calling thread and job(k), k = 1..n-1, on persistent thread k at the same
@@ -13800,10 +13784,11 @@ int main(int argc, char** argv) {
         // Both count against the cache's budget (ConversationCache::set_pool) and are given back before any parked conversation is evicted
         // and before the RAM floor is reached; their top-up runs in the background and only while the budget and the RAM floor plus 1 GiB
         // leave room.  The arena is never destroyed (a buffer made from it may outlive this scope's objects).
-        strata::core::SegmentPool* segpool = nullptr;
-        std::atomic<size_t> segpool_allow{0};   // bytes the filler may still make resident in this pass (set on the host thread)
-        std::unique_ptr<strata::core::SegmentPoolFiller> segpool_filler;   // (after the allowance: it is joined first)
-        ParkPoolsBudget pools_budget(nullptr, &ckpt_pool);   // (the arena joins below)
+        strata::core::ParkSegmentHost park_seg_host;
+        strata::core::CompositeParkBudget pools_budget(
+            nullptr,
+            [&ckpt_pool]() { return ckpt_pool.idle_bytes(); },
+            [&ckpt_pool](size_t want) { return ckpt_pool.shrink(want); });
         const size_t cache_mib_now = conversations.enabled() ? (size_t) o.conversation_cache_mib : 0;
         size_t park_ckpt_bytes = 0;   // one ready checkpoint (what pool_topup allocates)
         {
@@ -13825,43 +13810,26 @@ int main(int argc, char** argv) {
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
         auto segpool_kick = [&] {
-            if (segpool == nullptr || !segpool_filler) return;
             const size_t budget = o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0;
-            const size_t used = conversations.resident_bytes();
-            segpool_allow.store(budget > used ? budget - used : 0);
-            segpool_filler->kick();
+            park_seg_host.kick(budget, conversations.resident_bytes());
         };
         {
             const long long env_mib = park_segpool_env_mib();   // -1 unset
             const size_t want_mib = env_mib >= 0 ? (size_t) env_mib : park_plan.segpool_mib;
             if (want_mib > 0 && conversations.enabled()) {
                 const size_t budget = (size_t) o.conversation_cache_mib * 1024 * 1024;
-                const size_t bytes = std::min(want_mib * 1024 * 1024, budget / 4);   // never more than a quarter of the cache
-                segpool = new strata::core::SegmentPool(strata::core::segment_pool_os(), bytes);
-                if (segpool->active() && strata::core::segment_pool_install(segpool)) {
-                    pools_budget = ParkPoolsBudget(segpool, &ckpt_pool);
-                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                    segpool_filler = std::make_unique<strata::core::SegmentPoolFiller>(*segpool,
-                        [&segpool_allow, floor](size_t step) -> size_t {
-                            // upkeep only while the engine is idle (park_pool_policy.hpp): no page population beside a request's GPU work
-                            const size_t a = strata::core::park_pool_permit(strata::core::progress().busy.load(),
-                                                                            std::min(step, segpool_allow.load()));
-                            if (a == 0) return 0;
-                            const auto mem = strata::core::sample_host_memory();   // the floor and one more GiB of RAM must stay free
-                            if (!mem || mem->available < floor + ((uint64_t) 1 << 30) + a) return 0;
-                            segpool_allow.fetch_sub(std::min(a, segpool_allow.load()));
-                            return a;
-                        },
-                        [] { StageThreads::spread_current_thread(); });
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                if (park_seg_host.enable(want_mib, budget, floor, [] { StageThreads::spread_current_thread(); })) {
+                    pools_budget.set_primary(park_seg_host.pool());
                     if (std::getenv("STRATA_PARK_TRACE"))
                         std::fprintf(stderr, "strata parktrace: segpool %zu MiB reserved (%s %zu MiB, cache %lld MiB)\n",
-                                     segpool->capacity() >> 20, env_mib >= 0 ? "asked" : "default", want_mib, (long long) o.conversation_cache_mib);
-                } else {
-                    if (std::getenv("STRATA_PARK_TRACE")) std::fprintf(stderr, "strata parktrace: segpool not reserved (%zu MiB wanted)\n", want_mib);
-                    segpool = nullptr;   // (the object stays allocated, inert)
+                                     park_seg_host.pool()->capacity() >> 20, env_mib >= 0 ? "asked" : "default", want_mib, (long long) o.conversation_cache_mib);
+                } else if (std::getenv("STRATA_PARK_TRACE")) {
+                    std::fprintf(stderr, "strata parktrace: segpool not reserved (%zu MiB wanted)\n", want_mib);
                 }
             }
         }
+        strata::core::SegmentPool* const segpool = park_seg_host.pool();
         if (conversations.enabled() && (segpool != nullptr || ckpt_pool.on())) conversations.set_pool(&pools_budget);
         if (std::getenv("STRATA_PARK_TRACE"))
             std::fprintf(stderr, "strata parktrace: park pools: segment pool %zu MiB, checkpoint pool %s (ready %zu, cap %zu, %zu MiB each), cache %zu MiB, stages %zu\n",
@@ -16795,21 +16763,9 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
                 strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                strata::core::ConversationCheckpoint ck;
-                ck.ids = ids;
-                if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                    !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                if (!strata::core::conversation_archive::transfer_session_state(
+                        from, to, g, upto, &ids, nullptr, "batch admission", e))
                     return false;
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
-                        return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                        return false;
-                }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
             }
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
@@ -16822,12 +16778,9 @@ int main(int argc, char** argv) {
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
                 if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
+                    !strata::core::conversation_archive::transfer_draft_kv(
+                        mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(), draft_geometry, upto, e))
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
@@ -16852,26 +16805,11 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                if (at != nullptr) {
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
-                        return false;
-                } else {
-                    strata::core::ConversationCheckpoint ck;
-                    ck.ids = bs[(size_t) b].ids;
-                    if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
-                        return false;
-                }
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
-                        return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                        return false;
-                }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                const strata::core::ConversationCheckpoint* ck_ptr =
+                    at != nullptr ? &(k == 0 ? *at : at->stage_parts[k - 1]) : nullptr;
+                if (!strata::core::conversation_archive::transfer_session_state(
+                        from, to, g, upto, &bs[(size_t) b].ids, ck_ptr, "batch slot restore", e))
+                    return false;
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -16881,12 +16819,9 @@ int main(int argc, char** argv) {
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
                 if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
+                    !strata::core::conversation_archive::transfer_draft_kv(
+                        slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(), draft_geometry, upto, e))
                     return false;
                 mtp.set_prompt_len(upto);
             }
@@ -18071,34 +18006,27 @@ int main(int argc, char** argv) {
                                   " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
-                        std::vector<ConvCheckpoint> disk_checks;
-                        std::string why;
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
-                            refuse(why, strata::core::SessionError::memory);
+                        strata::core::conversation_archive::SaveSessionRequest sreq;
+                        sreq.path = path;
+                        sreq.identity = id;
+                        sreq.live_ids = live;
+                        sreq.live_images = live_imgs;
+                        sreq.checkpoints = checks;
+                        sreq.cvec_cached = cvec_cached;
+                        sreq.save_live = sl;
+                        sreq.min_free_disk_bytes = (uint64_t) o.session_min_free_mib << 20;
+                        sreq.ram_admit = admit;
+                        sreq.progress = moving;
+                        sreq.phase = blocking;
+                        const auto sres = strata::core::conversation_archive::save_session_file(sreq, ss, g, mtp.kv_state());
+                        if (!sres.ok) {
+                            refuse(sres.error, sres.error_code, sres.published);
                             continue;
                         }
-                        kept = disk_checks.size();
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
-                        strata::core::SavedConversation meta;
-                        std::vector<strata::core::SessionKvSource> sources;
-                        // the live running state comes off the device in one synchronous copy
-                        blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                         err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
-                        capture_ms = ms();
-                        strata::core::SessionWriteOptions wo;
-                        wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
-                        wo.progress = moving;
-                        wo.phase = blocking;
-                        strata::core::SessionStatus st;
-                        if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
-                            refuse(err, st.error, st.published);
-                            continue;
-                        }
-                        if (st.dir_flush_unsupported)
+                        kept = sres.kept_checkpoints;
+                        bytes = sres.bytes_written;
+                        capture_ms = sres.capture_ms;
+                        if (sres.dir_flush_unsupported)
                             std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
                                                  "folder, so the new name is not flushed\n", path.c_str());
                     } catch (const std::bad_alloc&) {
@@ -18110,47 +18038,32 @@ int main(int argc, char** argv) {
                                  path.c_str(), ms(), capture_ms);
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
-                    strata::core::SavedConversation image;
-                    size_t bytes = 0;
-                    try {
-                        // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
-                        // state and K/V part), checked as the file is parsed and before each array is allocated; the
-                        // file size follows from them.  The RAM the parse needs at its peak is asked first.
-                        strata::core::SessionReadLimits limits;
-                        limits.progress = moving;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session load)
-                        limits.admit = [floor, &o](uint64_t need, std::string& why) {
-                            const auto mem = strata::core::sample_host_memory();
-                            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
-                                  ram_note(mem) + ")";
-                            return false;
-                        };
-                        if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
-                        strata::core::SessionStatus st;
-                        if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
-                            refuse(err, st.error);
-                            continue;
-                        }
-                    } catch (const std::bad_alloc&) {
-                        refuse("not enough RAM to read the session", strata::core::SessionError::memory);
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    strata::core::conversation_archive::LoadSessionRequest lreq;
+                    lreq.path = path;
+                    lreq.identity = id;
+                    lreq.max_context = (uint64_t) o.max_context;
+                    lreq.max_checkpoints = (uint64_t) std::max(o.prompt_cache, 1);
+                    lreq.progress = moving;
+                    lreq.phase = blocking;
+                    lreq.park_budget = &pools_budget;
+                    lreq.ram_admit = [floor, &o](uint64_t need, std::string& why) {
+                        const auto mem = strata::core::sample_host_memory();
+                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                        if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                        why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                              std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                              ram_note(mem) + ")";
+                        return false;
+                    };
+                    auto lres = strata::core::conversation_archive::load_session_file(lreq, ss, g, mtp.kv_state());
+                    if (!lres.ok) {
+                        refuse(lres.error, lres.error_code);
                         continue;
                     }
-                    const double read_ms = ms();
-                    // the whole image against this engine, still without any device write
-                    blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) {
-                        refuse(err);
-                        continue;
-                    }
+                    strata::core::SavedConversation image = std::move(lres.image);
+                    const size_t bytes = lres.bytes_read;
+                    const double read_ms = lres.read_ms;
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
