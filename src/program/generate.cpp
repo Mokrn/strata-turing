@@ -40,6 +40,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/qsa_storage.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -22631,51 +22632,38 @@ int main(int argc, char** argv) {
                 // spare row at L / idx_block (the `dead` key the next block completion overwrites), which a
                 // conversation restore writes back; dead= is the spare key itself
                 uint64_t h_dead = h_tail, h_pool_full = h_tail;
-                const int64_t kvb = qs.head_dim, scb = (qs.head_dim / 64) * 2;
-                // a state's K/V arrays and their bytes per (cell, head) row: the host copy when it has one
-                auto kv_arrays = [&](const strata::core::QsaState& st) {
-                    const bool h = st.kv_mode != 0;
-                    std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
-                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
-                        a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
-                    } else if (st.kv_hybrid) {
-                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
-                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q4 : st.v_q4, q4b},
-                             {h ? st.host.k_scale : st.k_scale, scb}};
-                    } else if (st.kv_int8) {
-                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q : st.v_q, kvb},
-                             {h ? st.host.k_scale : st.k_scale, scb}, {h ? st.host.v_scale : st.v_scale, scb}};
-                    } else {
-                        a = {{h ? st.host.k_pool : st.k_pool, qs.head_dim * 2},
-                             {h ? st.host.v_pool : st.v_pool, qs.head_dim * 2}};
-                    }
-                    return a;
-                };
                 const int64_t end_cell = std::min<int64_t>(((L + qs.page_size - 1) / qs.page_size) * qs.page_size,
                                                            ss.max_cells);   // = the primary state's max_cells
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {   // this session's owned QSA ordinals only
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    if (!st.idx_peer_owned) {
-                        const size_t idx_elem = st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float);
-                        h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * idx_elem, h_pool);
-                        h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * idx_elem,
-                                               h_pool_full);
+                    if (strata::core::qsa_storage::idx_owned(st)) {
+                        h_pool = hash_dev(st.idx_pooled, strata::core::qsa_storage::idx_pooled_prefix_bytes(st, L, qs.idx_block, qs.idx_dim, false), h_pool);
+                        h_pool_full = hash_dev(st.idx_pooled, strata::core::qsa_storage::idx_pooled_prefix_bytes(st, L, qs.idx_block, qs.idx_dim, true), h_pool_full);
                     }
-                    // KV streaming: the host copy is the identity layout and holds every cell
-                    for (const auto& [pool, w] : kv_arrays(st)) {
-                        h_kv = hash_cells(pool, w, 0, L, h_kv);
-                        h_stale = hash_cells(pool, w, L, end_cell, h_stale);
+                    strata::core::KvPlaneDescriptor desc;
+                    std::string derr;
+                    if (strata::core::qsa_storage::describe_planes(st, g, L, false, false, desc, derr)) {
+                        for (int pi = 0; pi < 4; ++pi) {
+                            if (desc.ptrs[(size_t) pi] != nullptr && desc.row_bytes[(size_t) pi] > 0) {
+                                h_kv = hash_cells(desc.ptrs[(size_t) pi], desc.row_bytes[(size_t) pi], 0, L, h_kv);
+                                h_stale = hash_cells(desc.ptrs[(size_t) pi], desc.row_bytes[(size_t) pi], L, end_cell, h_stale);
+                            }
+                        }
                     }
                 }
                 uint64_t h_mtp = 1469598103934665603ull;
                 if (use_mtp) {
                     const strata::core::QsaState& ms = mtp.kv_state();
                     const int64_t mL = std::min<int64_t>(L, ms.max_cells);
-                    for (const auto& [pool, w] : kv_arrays(ms))
-                        if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
+                    strata::core::KvPlaneDescriptor mdesc;
+                    std::string merr;
+                    if (strata::core::qsa_storage::describe_planes(ms, g, mL, false, false, mdesc, merr)) {
+                        for (int pi = 0; pi < 4; ++pi)
+                            if (mdesc.ptrs[(size_t) pi] != nullptr && mdesc.row_bytes[(size_t) pi] > 0)
+                                h_mtp = hash_cells(mdesc.ptrs[(size_t) pi], mdesc.row_bytes[(size_t) pi], 0, mL, h_mtp);
+                    }
                 }
                 if (!hash_ok) {
                     std::printf("ERR reading state fingerprint\n");
